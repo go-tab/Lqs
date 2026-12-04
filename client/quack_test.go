@@ -1,0 +1,129 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestValidateQuackURI(t *testing.T) {
+	valid := []string{"quack://localhost:9494", "quack://127.0.0.1", "quack://localhost"}
+	for _, uri := range valid {
+		if _, err := validateQuackURI(uri); err != nil {
+			t.Fatalf("validateQuackURI(%q) 意外失败: %v", uri, err)
+		}
+	}
+	invalid := []string{
+		"",
+		"http://localhost:9494",
+		"quack://example.com:9494",
+		"quack://demo:placeholder@localhost:9494",
+		"quack://localhost:9494?token=placeholder",
+	}
+	for _, uri := range invalid {
+		if _, err := validateQuackURI(uri); err == nil {
+			t.Fatalf("validateQuackURI(%q) 应拒绝", uri)
+		}
+	}
+}
+
+func TestQuackClientRejectsDangerousSQLBeforeDial(t *testing.T) {
+	client := &QuackClient{URI: "quack://localhost:9494"}
+	for _, sql := range []string{
+		"DELETE FROM dataset",
+		"SELECT * FROM read_parquet('/etc/passwd')",
+		"SELECT * FROM read_xlsx('/etc/passwd')",
+	} {
+		_, err := client.Query(context.Background(), WorkerQueryRequest{SQL: sql})
+		var workerErr *WorkerError
+		if !errors.As(err, &workerErr) {
+			t.Fatalf("%q 应返回 WorkerError，实际 %v", sql, err)
+		}
+		if workerErr.Status != 400 {
+			t.Fatalf("%q 期望 HTTP 400，实际 %d", sql, workerErr.Status)
+		}
+	}
+}
+
+func TestQuackClientAttachmentSQL(t *testing.T) {
+	dir := t.TempDir()
+	client := &QuackClient{AllowedFileRoots: []string{dir}}
+
+	xlsxPath := filepath.Join(dir, "dataset'o.xlsx")
+	if err := os.WriteFile(xlsxPath, []byte("xlsx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sql, err := client.attachmentSQL(WorkerAttachment{
+		Alias: "dataset", Type: "xlsx", Path: xlsxPath,
+		Sheet: "销售明细", Range: "A4:D8", Header: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{
+		`CREATE OR REPLACE TEMP TABLE "dataset"`,
+		"read_xlsx(",
+		"sheet = '销售明细'",
+		"range = 'A4:D8'",
+		"header = true",
+		"stop_at_empty = false",
+	} {
+		if !strings.Contains(sql, fragment) {
+			t.Errorf("XLSX 附件 SQL 缺少 %q: %s", fragment, sql)
+		}
+	}
+	if !strings.Contains(sql, "dataset''o.xlsx") {
+		t.Errorf("附件路径没有正确转义单引号: %s", sql)
+	}
+
+	parquetPath := filepath.Join(dir, "dataset'o.parquet")
+	if err := os.WriteFile(parquetPath, []byte("parquet"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parquetSQL, err := client.attachmentSQL(WorkerAttachment{Alias: "dataset", Type: "parquet", Path: parquetPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(parquetSQL, "read_parquet(") || strings.Contains(parquetSQL, "header =") {
+		t.Fatalf("Parquet 附件 SQL 不符: %s", parquetSQL)
+	}
+	if !strings.Contains(parquetSQL, "dataset''o.parquet") {
+		t.Fatalf("Parquet 附件路径没有正确转义单引号: %s", parquetSQL)
+	}
+
+	for name, attachment := range map[string]WorkerAttachment{
+		"不支持的类型": {Alias: "dataset", Type: "mysql", Path: xlsxPath},
+		"非法别名":   {Alias: "bad alias", Type: "xlsx", Path: xlsxPath},
+		"非法区域":   {Alias: "dataset", Type: "xlsx", Path: xlsxPath, Range: "A1;DROP"},
+	} {
+		if _, err := client.attachmentSQL(attachment); err == nil {
+			t.Errorf("%s 应被拒绝", name)
+		}
+	}
+	outside := filepath.Join(t.TempDir(), "outside.xlsx")
+	if err := os.WriteFile(outside, []byte("xlsx"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.attachmentSQL(WorkerAttachment{Alias: "dataset", Type: "xlsx", Path: outside}); err == nil {
+		t.Fatal("允许目录外的附件应被拒绝")
+	}
+}
+
+// TestQuackClientLive 用真实 DuckDB CLI Quack 服务做可选回归；默认跳过。
+func TestQuackClientLive(t *testing.T) {
+	uri := os.Getenv("DUCKDB_QUACK_URI")
+	if strings.TrimSpace(uri) == "" {
+		t.Skip("未设置 DUCKDB_QUACK_URI")
+	}
+	client := &QuackClient{URI: uri, Token: os.Getenv("DUCKDB_QUACK_TOKEN")}
+	result, err := client.Query(context.Background(), WorkerQueryRequest{SQL: "SELECT 42 AS answer"})
+	if err != nil {
+		t.Fatalf("Quack 查询失败: %v", err)
+	}
+	if len(result.Columns) != 1 || result.Columns[0] != "answer" || len(result.Rows) != 1 || result.Rows[0]["answer"] != float64(42) {
+		t.Fatalf("SELECT 42 结果不符: %+v", result)
+	}
+}

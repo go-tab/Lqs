@@ -1,0 +1,11 @@
+/duckdb-worker
+/*.duckdb
+/*.duckdb.wal
+/extensions/
+/data/
+/dist/
+/bin/
+*.test
+*.out
+coverage.out
+.DS_Store
