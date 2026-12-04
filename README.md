@@ -112,13 +112,14 @@ func main() {
 
 ## 平台产物与守护
 
-`make cli-bundle PLATFORM=<platform>` 产出「官方 CLI + 离线扩展 + 自描述清单 `lqs.env`」的平台包；`make serve-cli` 以 Quack 服务方式启动并 `LOAD excel`。产物只落在本仓 `dist/`（被 `.gitignore` 忽略），不进版本库。
-
-针对老旧 Linux，官方 release 提供 `duckdb-cli-linux-{amd64,arm64}-musl.tar.gz`，扩展仓库有对应的 `linux_*_musl` 平台目录；`cmd/fetch-cli` 与 `cmd/fetch-extensions` 均已支持这两个平台。musl CLI 是动态链接的，官方压缩包不含加载器，构建时用 `MUSL_LOADER=<本机加载器路径>` 传入，加载器随平台包一起打包，`serve-cli` 会自动经加载器启动：
+`make package:<platform>` 一条命令产出该平台完整包（官方 CLI + 离线扩展 + musl 加载器 + 自描述清单 `lqs.env`）；`make serve-cli` 以 Quack 服务方式启动并 `LOAD excel`。产物只落在本仓 `dist/`（被 `.gitignore` 忽略），不进版本库。
 
 ```bash
-make cli-bundle PLATFORM=linux_amd64_musl MUSL_LOADER=/path/to/ld-musl-x86_64.so.1
+make package:linux_amd64_musl
+make package:osx_arm64
 ```
+
+针对老旧 Linux，官方 release 提供 `duckdb-cli-linux-{amd64,arm64}-musl.tar.gz`，扩展仓库有对应的 `linux_*_musl` 平台目录；`cmd/fetch-cli` 与 `cmd/fetch-extensions` 均已支持这两个平台。musl CLI 是动态链接的，官方压缩包不含加载器，`cmd/fetch-cli` 会自动从 Alpine 官方仓库的 musl 包提取 `ld-musl-*.so.1` 并随包携带，**不需要任何参数**；只有要用本地已有加载器覆盖时才设 `MUSL_LOADER=<文件>`。`serve-cli` 会自动经加载器启动。
 
 包结构与「优先复用对方已有 DuckDB、否则用随包内置引擎」的守护契约见 [`docs/contract.md`](docs/contract.md) 第 8 节；宿主发行包按该契约选配接入，不带平台包时宿主行为不变。
 

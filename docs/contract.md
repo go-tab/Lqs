@@ -126,7 +126,7 @@ Lqs 自带的分析服务是**独立进程**；宿主进程内不链接 `libduck
 
 - `client.Client` 只放行本机 HTTP 地址；`client.QuackClient` 只放行本机 Quack URI。若分析引擎部署在另一台机器，需要先在本文件定义远端访问与 TLS/token 契约，再放开校验。
 - `QuackClient` 把附件路径原样交给服务端解析，因此客户端与 Quack 服务端需同机、共享同一路径。
-- musl 动态加载器不在官方 CLI 压缩包内，需由 `-loader-from` 提供后随包；未提供时要求目标机已装 musl libc。
+- musl 动态加载器不在官方 CLI 压缩包内；`cmd/fetch-cli` 从 Alpine 官方 musl 包自动提取并随包，构建机需能访问 Alpine CDN，也可用 `-loader-from` 指定本地文件覆盖。
 - CLI + 真实 XLSX 附件的端到端验证尚未完成；当前端到端基线是内存 worker + DuckDB 驱动。
 - 第 8 节的平台产物包与部署守护只定义了契约与产物结构，Linux 目标机上的端到端启停尚未实测。
 
@@ -142,7 +142,7 @@ Lqs 自带的分析服务是**独立进程**；宿主进程内不链接 `libduck
 | --- | --- |
 | `lqs.env` | 自描述清单：`LQS_PLATFORM` / `LQS_DUCKDB_VERSION` / `LQS_CLI` / `LQS_EXT_DIR` / `LQS_LOADER`（可为空）；路径值均为包内相对路径 |
 | `bin/duckdb/v<version>/<platform>/duckdb` | 官方 DuckDB CLI（musl 平台为 musl 动态链接二进制） |
-| `bin/duckdb/v<version>/<platform>/ld-musl-<arch>.so.1` | musl 动态加载器，仅 musl 平台且提供 `-loader-from` 时存在 |
+| `bin/duckdb/v<version>/<platform>/ld-musl-<arch>.so.1` | musl 动态加载器，仅 musl 平台存在；由下载器自动从 Alpine 官方包提取，可用 `-loader-from` 覆盖 |
 | `extensions/duckdb/v<version>/<platform>/*.duckdb_extension` | 离线扩展（quack / httpfs / excel） |
 
 平台名沿用 DuckDB 官方目录名：`osx_arm64`、`linux_amd64`、`linux_arm64`、`linux_amd64_musl`、`linux_arm64_musl`、`windows_amd64`。

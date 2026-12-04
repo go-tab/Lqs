@@ -15,7 +15,8 @@ CLI_EXTENSIONS ?= quack,httpfs,excel
 CLI_BUNDLE ?= $(DIST_ROOT)/duckdb-cli-$(DUCKDB_VERSION_DIR)-$(PLATFORM).tar.gz
 CLI_TOKEN ?= probe-token
 EXTENSIONS ?= mysql,postgres_scanner,excel,quack,httpfs,odbc
-# musl CLI 是动态链接的，官方压缩包里没有加载器；由构建机显式提供本地文件后随包携带。
+# musl CLI 是动态链接的，官方压缩包里没有加载器；fetch-cli 会自动从 Alpine 官方仓库下载。
+# 只有需要用本地已有的加载器覆盖自动下载时，才设置 MUSL_LOADER。
 MUSL_LOADER ?=
 FETCH_CLI_LOADER_ARG := $(if $(strip $(MUSL_LOADER)),-loader-from "$(MUSL_LOADER)",)
 
@@ -27,7 +28,18 @@ else
 LOADER_FILE :=
 endif
 
-.PHONY: all build run test check tidy clean fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle serve-cli
+# make package:<platform>：一条命令产出该平台的完整包（CLI + 离线扩展 + lqs.env）。
+# musl 平台的加载器由 fetch-cli 自动下载，不需要任何参数。
+PLATFORM_BUNDLES := osx_arm64 linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl
+.PHONY: all build run test check tidy clean fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle serve-cli package $(foreach p,$(PLATFORM_BUNDLES),package\:$(p))
+
+package: cli-bundle
+
+define PLATFORM_BUNDLE_TARGET
+package\:$1:
+	$$(MAKE) PLATFORM=$1 cli-bundle
+endef
+$(foreach p,$(PLATFORM_BUNDLES),$(eval $(call PLATFORM_BUNDLE_TARGET,$(p))))
 
 all: check build
 
@@ -69,6 +81,7 @@ cli-bundle: fetch-cli fetch-cli-extensions
 		lqs.env \
 		bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM) \
 		extensions/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)
+	@echo "platform bundle: $(CLI_BUNDLE)"
 
 # Start the standalone DuckDB CLI as a Quack server. Keep stdin open so the
 # CLI process stays alive; the client must use quack://localhost:9494.

@@ -7,6 +7,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"flag"
 	"fmt"
@@ -17,13 +18,23 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
 
-const defaultVersion = "2.0.1"
+const (
+	defaultVersion = "2.0.1"
+	// musl 动态加载器不在 DuckDB 官方压缩包里，从 Alpine 官方 musl 包提取。
+	// 分支固定、具体版本号从仓库索引解析，避免写死一个会失效的 apk 文件名。
+	alpineBranch   = "v3.20"
+	alpineIndexURL = "https://dl-cdn.alpinelinux.org/alpine/" + alpineBranch + "/main/%s/"
+)
 
-var versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+var (
+	versionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
+	muslAPKPattern = regexp.MustCompile(`musl-[0-9][0-9A-Za-z._+-]*\.apk`)
+)
 
 func main() {
 	platform := flag.String("platform", hostPlatform(), "target platform, e.g. osx_arm64, linux_amd64, linux_amd64_musl")
@@ -133,7 +144,18 @@ func main() {
 		fmt.Printf("musl loader: %s\n", loaderPath)
 		return
 	}
-	fmt.Printf("提示：%s 的 CLI 需要 musl 动态加载器；目标机若未装 musl libc，请加 -loader-from <ld-musl-*.so.1> 随包携带\n", *platform)
+	if info, err := os.Stat(loaderPath); err == nil && info.Size() > 0 {
+		fmt.Printf("musl loader 已缓存: %s\n", loaderPath)
+		return
+	}
+	apkURL, err := muslLoaderURL(client, *platform)
+	if err != nil {
+		log.Fatalf("解析 musl 加载器下载地址: %v", err)
+	}
+	if err := extractLoader(client, apkURL, loaderPath, loader); err != nil {
+		log.Fatalf("下载 musl 加载器: %v（也可显式指定 -loader-from）", err)
+	}
+	fmt.Printf("musl loader (Alpine %s): %s\n", alpineBranch, loaderPath)
 }
 
 func cliAsset(platform string) string {
@@ -150,6 +172,108 @@ func loaderName(platform string) string {
 	default:
 		return ""
 	}
+}
+
+// alpineArch 把 Lqs 平台名映射到 Alpine 官方仓库的架构目录。
+func alpineArch(platform string) string {
+	switch platform {
+	case "linux_amd64_musl":
+		return "x86_64"
+	case "linux_arm64_musl":
+		return "aarch64"
+	default:
+		return ""
+	}
+}
+
+// muslLoaderURL 从 Alpine 仓库索引里解析当前 musl 包的地址，不写死易失效的版本号。
+func muslLoaderURL(client *http.Client, platform string) (string, error) {
+	arch := alpineArch(platform)
+	if arch == "" {
+		return "", fmt.Errorf("平台 %q 不需要 musl 加载器", platform)
+	}
+	index := fmt.Sprintf(alpineIndexURL, arch)
+	response, err := client.Get(index)
+	if err != nil {
+		return "", fmt.Errorf("GET %s: %w", index, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET %s: %s", index, response.Status)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
+	if err != nil {
+		return "", fmt.Errorf("读取索引: %w", err)
+	}
+	names := make(map[string]struct{})
+	for _, match := range muslAPKPattern.FindAllString(string(body), -1) {
+		names[match] = struct{}{}
+	}
+	if len(names) == 0 {
+		return "", fmt.Errorf("索引 %s 中没有 musl 包", index)
+	}
+	list := make([]string, 0, len(names))
+	for name := range names {
+		list = append(list, name)
+	}
+	sort.Strings(list)
+	return index + list[len(list)-1], nil
+}
+
+// extractLoader 从 Alpine apk（一段或多段 gzip tar）里取出加载器并写到固定目标路径。
+func extractLoader(client *http.Client, apkURL, dest, loader string) error {
+	response, err := client.Get(apkURL)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", apkURL, err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s: %s", apkURL, response.Status)
+	}
+	payload, err := io.ReadAll(io.LimitReader(response.Body, 32<<20))
+	if err != nil {
+		return fmt.Errorf("读取 apk: %w", err)
+	}
+
+	for offset := 0; offset < len(payload); {
+		source := bytes.NewReader(payload[offset:])
+		compressed, err := gzip.NewReader(source)
+		if err != nil {
+			return fmt.Errorf("读取 gzip 段: %w", err)
+		}
+		compressed.Multistream(false)
+		reader := tar.NewReader(compressed)
+		for {
+			header, err := reader.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return fmt.Errorf("解压 tar: %w", err)
+			}
+			// 只按文件名匹配，绝不用归档里的路径拼目标路径。
+			if header.Typeflag != tar.TypeReg || filepath.Base(header.Name) != loader {
+				continue
+			}
+			file, err := io.ReadAll(io.LimitReader(reader, 16<<20))
+			if err != nil {
+				return fmt.Errorf("读取 %s: %w", loader, err)
+			}
+			if len(file) == 0 {
+				return fmt.Errorf("加载器文件为空: %s", loader)
+			}
+			if err := os.WriteFile(dest, file, 0o755); err != nil {
+				return fmt.Errorf("写出 %s: %w", dest, err)
+			}
+			return nil
+		}
+		consumed := len(payload) - offset - source.Len()
+		if consumed <= 0 {
+			break
+		}
+		offset += consumed
+	}
+	return fmt.Errorf("Alpine 包 %s 中没有 %s", apkURL, loader)
 }
 
 func copyLoader(source, dest string) error {
