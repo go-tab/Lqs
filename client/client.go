@@ -15,15 +15,20 @@ import (
 
 const defaultWorkerTimeout = 30 * time.Second
 
-// WorkerAttachment 只暴露 worker 查询必需的字段；type=xlsx 走 worker 的本地 XLSX 附件，
-// sheet / range / header 对应 DuckDB read_xlsx 的选项。
+// WorkerAttachment 暴露 worker 查询需要的字段：本地文件附件用 path/sheet/range/header，
+// 跨源附件用 dsn/user/password/query；密码由调用方负责不写入日志与 prompt。
 type WorkerAttachment struct {
-	Alias  string `json:"alias"`
-	Type   string `json:"type"`
-	Path   string `json:"path"`
-	Sheet  string `json:"sheet,omitempty"`
-	Range  string `json:"range,omitempty"`
-	Header bool   `json:"header,omitempty"`
+	Alias       string `json:"alias"`
+	Type        string `json:"type"`
+	Path        string `json:"path,omitempty"`
+	DSN         string `json:"dsn,omitempty"`
+	User        string `json:"user,omitempty"`
+	Password    string `json:"password,omitempty"`
+	Query       string `json:"query,omitempty"`
+	Sheet       string `json:"sheet,omitempty"`
+	Range       string `json:"range,omitempty"`
+	Header      bool   `json:"header,omitempty"`
+	Materialize bool   `json:"materialize,omitempty"`
 }
 
 // WorkerQueryRequest 是 POST /v1/query 的请求体（字段与 engine.QueryRequest 对齐）。

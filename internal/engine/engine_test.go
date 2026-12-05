@@ -38,7 +38,7 @@ func TestQueryRejectsUnsafeSQL(t *testing.T) {
 		Threads:       1,
 	})
 
-	if _, err := duck.Query(context.Background(), QueryRequest{SQL: "ATTACH 'x' AS y"}); err != ErrUnsafeSQL {
+	if _, err := duck.Query(context.Background(), QueryRequest{SQL: "DELETE FROM x"}); err != ErrUnsafeSQL {
 		t.Fatalf("expected ErrUnsafeSQL, got %v", err)
 	}
 }
@@ -79,14 +79,17 @@ func TestMSSQLAttachmentStatements(t *testing.T) {
 	duck := New(config.Config{})
 
 	statements, err := duck.attachmentStatements(Attachment{
-		Alias: "mssql_erp",
-		Type:  "sqlserver",
-		DSN:   "Server=db.example.invalid,1433;Database=sample;User Id=demo;Password=placeholder",
+		Alias:    "mssql_erp",
+		Type:     "sqlserver",
+		DSN:      "DRIVER={ODBC Driver 18 for SQL Server};Server=db.example.invalid,1433;Database=sample;TrustServerCertificate=yes",
+		User:     "demo",
+		Password: "placeholder",
+		Query:    "SELECT * FROM dbo.ORDERS",
 	})
 	if err != nil {
 		t.Fatalf("mssql statements: %v", err)
 	}
-	want := `ATTACH 'Server=db.example.invalid,1433;Database=sample;User Id=demo;Password=placeholder' AS "mssql_erp" (TYPE mssql)`
+	want := `CREATE VIEW "mssql_erp" AS SELECT * FROM odbc_query('DRIVER={ODBC Driver 18 for SQL Server};Server=db.example.invalid,1433;Database=sample;TrustServerCertificate=yes;UID=demo;PWD=placeholder', 'SELECT * FROM dbo.ORDERS')`
 	if len(statements) != 1 || statements[0] != want {
 		t.Fatalf("unexpected mssql statements: %v", statements)
 	}

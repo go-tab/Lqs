@@ -7,37 +7,31 @@ import (
 )
 
 var (
-	forbiddenSQLWords = regexp.MustCompile(`(?i)\b(ATTACH|DETACH|INSTALL|LOAD|COPY|EXPORT|IMPORT|PRAGMA|CALL|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|SET|RESET|CHECKPOINT|VACUUM|FORCE|EXECUTE)\b`)
+	forbiddenSQLWords = regexp.MustCompile(`(?i)\b(COPY|EXPORT|IMPORT|PRAGMA|CALL|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|SET|RESET|CHECKPOINT|VACUUM|FORCE|EXECUTE|INSTALL)\b`)
 	forbiddenSQLFuncs = regexp.MustCompile(`(?i)\b(read_csv|read_csv_auto|read_parquet|parquet_scan|read_json|read_json_auto|json_scan|read_xlsx|read_xls|read_text|read_blob|glob|sqlite_scan|postgres_scan|mysql_scan|httpfs)\b`)
 )
 
-// IsReadOnlySQL is a deliberately conservative guard for the POC.
-// It strips comments and quoted literals, then allows only one SELECT/WITH statement.
+// IsReadOnlySQL 校验 SQL 不含写操作与直接文件读取。
+// 调用方是可信的数据开发，允许 LOAD / ATTACH / DETACH 与 SELECT 组成多语句，
+// 以便直接使用数据库扩展接入数据源。
 func IsReadOnlySQL(sqlText string) bool {
-	clean := stripSQLNoise(sqlText)
-	clean = strings.TrimSpace(clean)
+	clean := strings.TrimSpace(stripSQLNoise(sqlText))
 	if clean == "" {
 		return false
 	}
 
-	// Allow one optional trailing semicolon, but reject stacked statements.
-	body := strings.TrimSpace(strings.TrimSuffix(clean, ";"))
-	if strings.Contains(body, ";") {
-		return false
-	}
-
-	words := strings.Fields(body)
+	words := strings.Fields(clean)
 	if len(words) == 0 {
 		return false
 	}
 	first := strings.ToUpper(words[0])
-	if first != "SELECT" && first != "WITH" {
+	if first != "SELECT" && first != "WITH" && first != "LOAD" && first != "ATTACH" && first != "DETACH" {
 		return false
 	}
-	if forbiddenSQLWords.MatchString(body) {
+	if forbiddenSQLWords.MatchString(clean) {
 		return false
 	}
-	if forbiddenSQLFuncs.MatchString(body) {
+	if forbiddenSQLFuncs.MatchString(clean) {
 		return false
 	}
 	return true

@@ -11,9 +11,12 @@ BUNDLE ?= dist/duckdb-extensions-$(PLATFORM).tar.gz
 CLI_ROOT := $(DIST_ROOT)/bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)
 CLI_BIN := $(CLI_ROOT)/duckdb
 CLI_EXT_DIR := $(DIST_ROOT)/extensions/duckdb
-CLI_EXTENSIONS ?= quack,httpfs,excel
+CLI_EXTENSIONS ?= quack,httpfs,excel,mysql,postgres_scanner,odbc
 CLI_BUNDLE ?= $(DIST_ROOT)/duckdb-cli-$(DUCKDB_VERSION_DIR)-$(PLATFORM).tar.gz
 CLI_TOKEN ?= probe-token
+# Microsoft ODBC 驱动为专有软件，构建期下载、产物落 dist/；可用本地 apk 覆盖。
+MSSQL_ODBC_DRIVER_URL ?=
+FETCH_CLI_ODBC_ARG := $(if $(strip $(MSSQL_ODBC_DRIVER_URL)),-odbc-driver-url "$(MSSQL_ODBC_DRIVER_URL)",)
 EXTENSIONS ?= mysql,postgres_scanner,excel,quack,httpfs,odbc
 # musl CLI 是动态链接的，官方压缩包里没有加载器；fetch-cli 会自动从 Alpine 官方仓库下载。
 # 只有需要用本地已有的加载器覆盖自动下载时，才设置 MUSL_LOADER。
@@ -62,25 +65,26 @@ extension-bundle:
 # Official DuckDB CLI: the standalone analysis process. Pure-Go downloader,
 # no cgo needed. Binary lands in <repo>/dist/bin/duckdb/v<version>/<platform>/.
 fetch-cli:
-	CGO_ENABLED=0 go run ./cmd/fetch-cli -dir $(DIST_ROOT) -platform $(PLATFORM) -version $(DUCKDB_VERSION_DIR) $(FETCH_CLI_LOADER_ARG)
+	CGO_ENABLED=0 go run ./cmd/fetch-cli -dir $(DIST_ROOT) -platform $(PLATFORM) -version $(DUCKDB_VERSION_DIR) $(FETCH_CLI_LOADER_ARG) $(FETCH_CLI_ODBC_ARG)
 
 # Extensions required by the standalone CLI Quack service, stored next to the CLI
 # under <repo>/dist/extensions/duckdb/v<version>/<platform>/.
 fetch-cli-extensions:
 	CGO_ENABLED=1 go run ./cmd/fetch-extensions -dir $(CLI_EXT_DIR) -platform $(PLATFORM) -extensions $(CLI_EXTENSIONS)
 
-# One tarball per platform: CLI binary + its Quack/httpfs/excel extensions.
+# One tarball per platform: CLI + offline extensions + musl runtime (optional).
 cli-bundle: fetch-cli fetch-cli-extensions
 	mkdir -p $(dir $(CLI_BUNDLE))
 	@loader=""; if [ -n "$(LOADER_FILE)" ] && [ -f "$(CLI_ROOT)/$(LOADER_FILE)" ]; then loader="bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)/$(LOADER_FILE)"; fi; \
-	 printf 'LQS_PLATFORM=%s\nLQS_DUCKDB_VERSION=%s\nLQS_CLI=%s\nLQS_EXT_DIR=%s\nLQS_LOADER=%s\n' \
+	 lib_dir=""; if [ -d "$(DIST_ROOT)/lib/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)" ]; then lib_dir="lib/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)"; fi; \
+	 odbc_conf=""; if [ -f "$(DIST_ROOT)/etc/odbcinst.ini" ]; then odbc_conf="etc/odbcinst.ini"; fi; \
+	 printf 'LQS_PLATFORM=%s\nLQS_DUCKDB_VERSION=%s\nLQS_CLI=%s\nLQS_EXT_DIR=%s\nLQS_LOADER=%s\nLQS_LIB_DIR=%s\nLQS_ODBC_CONF=%s\n' \
 	   '$(PLATFORM)' '$(DUCKDB_VERSION_DIR)' \
 	   'bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)/duckdb' \
-	   'extensions/duckdb' "$$loader" > $(DIST_ROOT)/lqs.env
-	tar -czf $(CLI_BUNDLE) -C $(DIST_ROOT) \
-		lqs.env \
-		bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM) \
-		extensions/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)
+	   'extensions/duckdb' "$$loader" "$$lib_dir" "$$odbc_conf" > $(DIST_ROOT)/lqs.env
+	@assets="lqs.env bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM) extensions/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)"; \
+	 for extra in lib etc licenses; do if [ -d "$(DIST_ROOT)/$$extra" ]; then assets="$$assets $$extra"; fi; done; \
+	 tar -czf $(CLI_BUNDLE) -C $(DIST_ROOT) $$assets
 	@echo "platform bundle: $(CLI_BUNDLE)"
 
 # Start the standalone DuckDB CLI as a Quack server. Keep stdin open so the

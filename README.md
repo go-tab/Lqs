@@ -107,12 +107,16 @@ func main() {
 
 - `xlsx` / `excel`：DuckDB `excel` 扩展的 `read_xlsx`。可声明 `sheet` / `range` / `header`；服务端显式写出 `header` 与 `stop_at_empty = false`，避免按首行宽度猜列数或遇到空行提前停止。
 - `parquet`：内建 `read_parquet`，不需要扩展。
-- `mysql` / `postgres` / `mssql` / `odbc` / `dm` / `duckdb`：跨源 `ATTACH` 或结果视图，详见 `docs/contract.md`。
+- `mysql` / `postgres`：跨源 `ATTACH`，`dsn` 由附件声明。
+- `mssql` / `sqlserver`：经 `odbc_scanner` 与 Microsoft ODBC Driver 18 执行 `odbc_query(<dsn>, <query>)`，注册成视图；需要 `query`，可选 `materialize`。
+- `odbc` / `dm` / `dameng`：源端 `SELECT/WITH` 结果注册成视图，详见 `docs/contract.md`。
 - SQL 正文里写 `read_xlsx(...)` / `read_parquet(...)` / `ATTACH` 等一律由只读守卫拒绝；文件路径只能由 `attachments` 声明，并受 `DUCKDB_FILE_ROOTS` 限制。
 
 ## 平台产物与守护
 
-`make package:<platform>` 一条命令产出该平台完整包（官方 CLI + 离线扩展 + musl 加载器 + 自描述清单 `lqs.env`）；`make serve-cli` 以 Quack 服务方式启动并 `LOAD excel`。产物只落在本仓 `dist/`（被 `.gitignore` 忽略），不进版本库。
+`make package:<platform>` 一条命令产出该平台完整包（官方 CLI + 离线扩展 + musl 加载器 + C++/ODBC 运行时 + 自描述清单 `lqs.env`）；`make serve-cli` 以 Quack 服务方式启动并预置离线扩展。产物只落在本仓 `dist/`（被 `.gitignore` 忽略），不进版本库。
+
+musl 包随包携带 mysql / postgres_scanner / odbc_scanner 扩展，以及 unixODBC、krb5 与 Microsoft ODBC Driver 18 的 musl 版运行时；`lqs.env` 用 `LQS_LIB_DIR` 与 `LQS_ODBC_CONF` 声明包内相对路径。微软驱动是专有软件：构建期从官方 apk 下载，许可证与第三方声明落在 `licenses/`，二进制不进版本库。可用 `MSSQL_ODBC_DRIVER_URL=<apk>` 指向内网镜像或本地文件服务的同名 apk。
 
 ```bash
 make package:linux_amd64_musl

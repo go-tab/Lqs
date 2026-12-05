@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -80,5 +82,46 @@ func TestMuslAPKPattern(t *testing.T) {
 	got := muslAPKPattern.FindAllString(index, -1)
 	if len(got) != 1 || got[0] != "musl-1.2.5-r4.apk" {
 		t.Fatalf("索引解析结果 = %v，期望只取 musl 主包", got)
+	}
+}
+
+func TestMuslBundleSpecs(t *testing.T) {
+	bundles := muslBundleSpecs("/tmp/runtime")
+	if len(bundles) == 0 {
+		t.Fatal("musl 运行时清单不应为空")
+	}
+	all := map[string]bool{}
+	for _, bundle := range bundles {
+		if bundle.dest != "/tmp/runtime" {
+			t.Errorf("bundle %s 的目标目录 = %q", bundle.label, bundle.dest)
+		}
+		for _, asset := range bundle.assets {
+			all[asset.dest] = true
+		}
+	}
+	for _, want := range []string{
+		"libstdc++.so.6", "libgcc_s.so.1", "libodbc.so.2", "libodbcinst.so.2",
+		"libkrb5.so.3", "libgssapi_krb5.so.2", "libkrb5support.so.0",
+		"libk5crypto.so.3", "libkeyutils.so.1", "libcom_err.so.2",
+	} {
+		if !all[want] {
+			t.Errorf("musl 运行时缺少 %s", want)
+		}
+	}
+}
+
+func TestMicrosoftODBCDriverURL(t *testing.T) {
+	cases := map[string]string{
+		"linux_amd64_musl": "amd64",
+		"linux_arm64_musl": "arm64",
+	}
+	for platform, want := range cases {
+		if got := msodbcArch(platform); got != want {
+			t.Errorf("msodbcArch(%q) = %q, want %q", platform, got, want)
+		}
+		url := fmt.Sprintf(msodbcDriverURL, msodbcArch(platform))
+		if !strings.HasSuffix(url, "_"+want+".apk") {
+			t.Errorf("ODBC 驱动 URL = %q", url)
+		}
 	}
 }

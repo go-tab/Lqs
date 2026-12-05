@@ -45,12 +45,10 @@ var knownExtensions = map[string]knownExtension{
 		file: "httpfs",
 		url:  coreURL("httpfs"),
 	},
-	// ODBC scanner is published in the nightly C-API repository, not the stable one.
+	// ODBC scanner ships in the core repository from DuckDB v2.0.1.
 	"odbc": {
 		file: "odbc_scanner",
-		url: func(_, platform string) string {
-			return fmt.Sprintf("https://nightly-extensions.duckdb.org/v1.2.0/%s/odbc_scanner.duckdb_extension.gz", platform)
-		},
+		url:  coreURL("odbc_scanner"),
 	},
 }
 

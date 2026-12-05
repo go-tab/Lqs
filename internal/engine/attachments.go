@@ -35,7 +35,7 @@ func requiredExtensions(req QueryRequest) ([]string, error) {
 		case "excel", "xlsx":
 			set["excel"] = struct{}{}
 		case "mssql", "sqlserver":
-			set["mssql"] = struct{}{}
+			set["odbc_scanner"] = struct{}{}
 		case "odbc", "dm", "dameng":
 			set["odbc_scanner"] = struct{}{}
 		}
@@ -65,10 +65,7 @@ func (e *Engine) attachmentStatements(attachment Attachment) ([]string, error) {
 		}
 		return []string{fmt.Sprintf("ATTACH %s AS %s (TYPE postgres, READ_ONLY)", quoteString(attachment.DSN), quoteIdentifier(attachment.Alias))}, nil
 	case "mssql", "sqlserver":
-		if strings.TrimSpace(attachment.DSN) == "" {
-			return nil, fmt.Errorf("mssql attachment %s requires dsn (e.g. Server=host,1433;Database=db;User Id=<user>;Password=<password>)", attachment.Alias)
-		}
-		return []string{fmt.Sprintf("ATTACH %s AS %s (TYPE mssql)", quoteString(attachment.DSN), quoteIdentifier(attachment.Alias))}, nil
+		return e.odbcAttachmentStatements(attachment)
 	case "odbc", "dm", "dameng":
 		return e.odbcAttachmentStatements(attachment)
 	case "duckdb":

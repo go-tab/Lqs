@@ -6,7 +6,7 @@ import "errors"
 var ErrBusy = errors.New("duckdb worker is busy")
 
 // ErrUnsafeSQL is returned when the SQL guard rejects a statement.
-var ErrUnsafeSQL = errors.New("only read-only SELECT/WITH queries are allowed")
+var ErrUnsafeSQL = errors.New("SQL contains forbidden statements or file reads")
 
 // Attachment describes a remote database or file that should be available to the query.
 type Attachment struct {
