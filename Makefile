@@ -1,9 +1,8 @@
-APP := duckdb-worker
 GOOS_NAME := $(shell go env GOOS | sed 's/^darwin$$/osx/')
 HOST_PLATFORM := $(GOOS_NAME)_$(shell go env GOARCH)
 PLATFORM ?= $(HOST_PLATFORM)
 DUCKDB_VERSION ?= 2.0.1
-# DuckDB 的 SELECT version() 带 v 前缀，扩展目录也按 v<version> 组织。
+# DuckDB 的扩展目录按 v<version> 组织；fetch-cli 与 fetch-extensions 共用此版本目录。
 DUCKDB_VERSION_DIR ?= v$(DUCKDB_VERSION)
 # 独立仓：交付产物只落在本仓 dist/，不写工作区根或其他仓库。
 DIST_ROOT ?= $(abspath $(CURDIR)/dist)
@@ -11,13 +10,14 @@ BUNDLE ?= dist/duckdb-extensions-$(PLATFORM).tar.gz
 CLI_ROOT := $(DIST_ROOT)/bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)
 CLI_BIN := $(CLI_ROOT)/duckdb
 CLI_EXT_DIR := $(DIST_ROOT)/extensions/duckdb
-CLI_EXTENSIONS ?= quack,httpfs,excel,mysql,postgres_scanner,odbc
+# Quack 客户端只需 quack（CLI 分析服务）与 excel（read_xlsx）；httpfs 供跨机扩展获取备选。
+CLI_EXTENSIONS ?= quack,httpfs,excel
 CLI_BUNDLE ?= $(DIST_ROOT)/duckdb-cli-$(DUCKDB_VERSION_DIR)-$(PLATFORM).tar.gz
 CLI_TOKEN ?= probe-token
 # Microsoft ODBC 驱动为专有软件，构建期下载、产物落 dist/；可用本地 apk 覆盖。
 MSSQL_ODBC_DRIVER_URL ?=
 FETCH_CLI_ODBC_ARG := $(if $(strip $(MSSQL_ODBC_DRIVER_URL)),-odbc-driver-url "$(MSSQL_ODBC_DRIVER_URL)",)
-EXTENSIONS ?= mysql,postgres_scanner,excel,quack,httpfs,odbc
+EXTENSIONS ?= quack,httpfs,excel
 # musl CLI 是动态链接的，官方压缩包里没有加载器；fetch-cli 会自动从 Alpine 官方仓库下载。
 # 只有需要用本地已有的加载器覆盖自动下载时，才设置 MUSL_LOADER。
 MUSL_LOADER ?=
@@ -33,8 +33,9 @@ endif
 
 # make package:<platform>：一条命令产出该平台的完整包（CLI + 离线扩展 + lqs.env）。
 # musl 平台的加载器由 fetch-cli 自动下载，不需要任何参数。
+# 全仓纯 Go：所有 Go 工具均以 CGO_ENABLED=0 运行，不链接 libduckdb。
 PLATFORM_BUNDLES := osx_arm64 linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl
-.PHONY: all build run test check tidy clean fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle serve-cli package $(foreach p,$(PLATFORM_BUNDLES),package\:$(p))
+.PHONY: all test check tidy clean dev serve build install web-build web-dev serve-cli fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle package $(foreach p,$(PLATFORM_BUNDLES),package\:$(p))
 
 package: cli-bundle
 
@@ -44,35 +45,64 @@ package\:$1:
 endef
 $(foreach p,$(PLATFORM_BUNDLES),$(eval $(call PLATFORM_BUNDLE_TARGET,$(p))))
 
-all: check build
+all: check
 
-build:
-	CGO_ENABLED=1 go build -o $(APP) ./cmd/duckdb-worker
+# ===== 开发与运行 =====
 
-# Download the DuckDB extensions once, for the current OS/CPU, into ./extensions.
-# The worker then only LOADs them and never touches the network.
+# make dev：开发模式——同时启动 Go 后端（9080）与 Vite dev server（5173，/api 代理到后端）。
+# 前端改代码热更新，后端改代码需手动重启。Ctrl+C 同时停止两个进程。
+ADDR ?= 127.0.0.1:9080
+dev:
+	@echo "启动开发模式：Go 后端 $(ADDR) + Vite 5173"
+	@trap 'kill 0' INT TERM; \
+	CGO_ENABLED=0 go run ./cmd/lqs serve -addr $(ADDR) & \
+	cd web && npm run dev & \
+	wait
+
+# make serve：单二进制模式——先构建前端并内嵌，再启动 lqs serve。
+# 适合不需要改前端时的调试与部署预览。
+serve: web-build
+	CGO_ENABLED=0 go run -tags embed_frontend ./cmd/lqs serve -addr $(ADDR)
+
+# make build：构建含内嵌前端的 lqs 二进制到 dist/lqs。
+build: web-build
+	@mkdir -p dist
+	CGO_ENABLED=0 go build -tags embed_frontend -o dist/lqs ./cmd/lqs
+	@echo "二进制已生成：dist/lqs"
+
+# Web 控制台：go install 后可在本机直接运行，纯 Go、零 CGO。
+# 需先运行 make web-build 构建前端产物。
+install:
+	CGO_ENABLED=0 go install -tags embed_frontend ./cmd/lqs
+
+# 前端：独立 Vite + React 项目，构建产物内嵌进 Go 二进制
+web-build:
+	cd web && npm install && npm run build
+
+web-dev:
+	cd web && npm run dev
+
+# 下载扩展到本地 ./extensions（纯 Go 下载器，版本显式传入）。
 fetch-extensions:
-	CGO_ENABLED=1 go run ./cmd/fetch-extensions -dir ./extensions
+	CGO_ENABLED=0 go run ./cmd/fetch-extensions -dir ./extensions -version $(DUCKDB_VERSION_DIR) -extensions $(EXTENSIONS)
 
 extensions: fetch-extensions
 
-# Cross-platform offline bundle: download Linux/other-platform binaries on an
-# internet-connected machine, then copy the tarball into the intranet.
+# 跨平台离线扩展包：在联网机器上下载，再把 tarball 拷进内网。
 extension-bundle:
 	mkdir -p dist
-	CGO_ENABLED=1 go run ./cmd/fetch-extensions -dir ./dist/extensions -platform $(PLATFORM) -extensions $(EXTENSIONS) -bundle $(BUNDLE)
+	CGO_ENABLED=0 go run ./cmd/fetch-extensions -dir ./dist/extensions -platform $(PLATFORM) -version $(DUCKDB_VERSION_DIR) -extensions $(EXTENSIONS) -bundle $(BUNDLE)
 
-# Official DuckDB CLI: the standalone analysis process. Pure-Go downloader,
-# no cgo needed. Binary lands in <repo>/dist/bin/duckdb/v<version>/<platform>/.
+# 官方 DuckDB CLI：独立分析进程，纯 Go 下载器，no cgo。
+# 二进制落在 <repo>/dist/bin/duckdb/v<version>/<platform>/。
 fetch-cli:
 	CGO_ENABLED=0 go run ./cmd/fetch-cli -dir $(DIST_ROOT) -platform $(PLATFORM) -version $(DUCKDB_VERSION_DIR) $(FETCH_CLI_LOADER_ARG) $(FETCH_CLI_ODBC_ARG)
 
-# Extensions required by the standalone CLI Quack service, stored next to the CLI
-# under <repo>/dist/extensions/duckdb/v<version>/<platform>/.
+# CLI Quack 服务所需扩展，落到 CLI 旁的 <repo>/dist/extensions/duckdb/...。
 fetch-cli-extensions:
-	CGO_ENABLED=1 go run ./cmd/fetch-extensions -dir $(CLI_EXT_DIR) -platform $(PLATFORM) -extensions $(CLI_EXTENSIONS)
+	CGO_ENABLED=0 go run ./cmd/fetch-extensions -dir $(CLI_EXT_DIR) -platform $(PLATFORM) -version $(DUCKDB_VERSION_DIR) -extensions $(CLI_EXTENSIONS)
 
-# One tarball per platform: CLI + offline extensions + musl runtime (optional).
+# 一平台一个压缩包：CLI + 离线扩展 + musl 运行时（可选）。
 cli-bundle: fetch-cli fetch-cli-extensions
 	mkdir -p $(dir $(CLI_BUNDLE))
 	@loader=""; if [ -n "$(LOADER_FILE)" ] && [ -f "$(CLI_ROOT)/$(LOADER_FILE)" ]; then loader="bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)/$(LOADER_FILE)"; fi; \
@@ -87,9 +117,8 @@ cli-bundle: fetch-cli fetch-cli-extensions
 	 tar -czf $(CLI_BUNDLE) -C $(DIST_ROOT) $$assets
 	@echo "platform bundle: $(CLI_BUNDLE)"
 
-# Start the standalone DuckDB CLI as a Quack server. Keep stdin open so the
-# CLI process stays alive; the client must use quack://localhost:9494.
-# LOAD excel 是 read_xlsx 的前提；离线环境要先 make fetch-cli-extensions。
+# 以 Quack 服务方式启动官方 DuckDB CLI。保持 stdin 打开以便进程存活；
+# 客户端必须用 quack://localhost:9494。LOAD excel 是 read_xlsx 的前提。
 # musl 平台且随包带加载器时，用加载器启动动态链接的 CLI。
 serve-cli:
 	@if [ -n "$(LOADER_FILE)" ] && [ -f "$(CLI_ROOT)/$(LOADER_FILE)" ]; then \
@@ -99,20 +128,17 @@ serve-cli:
 	 fi; \
 	 sleep 3600 | "$$@" -cmd "SET extension_directory='$(CLI_EXT_DIR)'; LOAD quack; LOAD excel; CREATE OR REPLACE SECRET probe (TYPE QUACK, TOKEN '$(CLI_TOKEN)');" -serve quack:probe
 
-run:
-	CGO_ENABLED=1 go run ./cmd/duckdb-worker
-
 test:
-	CGO_ENABLED=1 go test ./...
+	CGO_ENABLED=0 go test ./...
 
 check:
 	@test -z "$$(gofmt -l .)" || (echo '请先运行 gofmt -w .'; exit 1)
-	CGO_ENABLED=1 go vet ./...
-	CGO_ENABLED=1 go test ./...
-	CGO_ENABLED=0 go build ./client/...
+	CGO_ENABLED=0 go vet ./...
+	CGO_ENABLED=0 go test ./...
+	CGO_ENABLED=0 go build ./...
 
 tidy:
 	go mod tidy
 
 clean:
-	rm -f $(APP)
+	rm -rf dist

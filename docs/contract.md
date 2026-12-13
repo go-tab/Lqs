@@ -1,161 +1,108 @@
-# Lqs 对外契约 v1
+# Lqs 对外契约 v2（Quack-only）
 
 > 本文件是 Lqs 与宿主之间的**唯一契约真源**。变更先在这里定稿、随 Lqs 发版，宿主再升级消费。
 > 宿主不得引用 Lqs 源码、不得 `replace` 到本地路径、不得把两个仓库放进同一 workspace。
+>
+> v2 收敛为单一路线：**纯 Go 的 QuackClient + 独立 DuckDB CLI 的 Quack 服务**。
+> 仓库不含内嵌 DuckDB 引擎，整体 `CGO_ENABLED=0` 可编译。
 
-## 1. 两种消费方式
+## 1. 一个 module，两种用法
 
-| 方式 | 入口 | 宿主要求 |
+`github.com/go-tab/lqs` 是**一个 Go module**：`go get` 拉的是整个模块（含 `client/`、`cmd/lqs/`、`internal/`），不存在「只装内核」的独立发布包。Go 的发布单元是 module，依赖粒度才是 package。
+
+| 用法 | 入口 | 说明 |
 | --- | --- | --- |
-| Go module | `go get github.com/go-tab/lqs@<版本>`，公开包 `client` | 纯 Go、`CGO_ENABLED=0` 可编译 |
-| HTTP | `POST /v1/query`，Bearer token | 任意语言，只需 HTTP 客户端 |
+| 作为库 import（内核） | `go get github.com/go-tab/lqs@<版本>` 后 `import ".../client"` | 纯 Go、`CGO_ENABLED=0`；只链接用到的包，不会把 Web 模块编进宿主 |
+| 作为应用 install | `go install github.com/go-tab/lqs/cmd/lqs@<版本>` 后运行 `lqs serve` / `lqs query` / `lqs version` | 得到带 Web 控制台与 CLI 的单个二进制；Web 只监听 `127.0.0.1:9080`，零 CGO |
 
-Lqs 自带的分析服务是**独立进程**；宿主进程内不链接 `libduckdb`。
+分析引擎是**独立的官方 DuckDB CLI 进程**（以 Quack 服务方式启动），宿主进程不链接 `libduckdb`、不需要 CGO 工具链。`client.QuackClient` 经 ADBC 协议访问该进程，只允许本机地址。
+
+Web 控制台是同一 module 里的可安装应用：浏览器表单配置 Quack 地址/token/文件根目录、声明附件、提交 SQL，`POST /api/query` 经 `internal/service`（统一查询服务）调用 `client.Worker` 引擎适配器执行，并把 `WorkerQueryResult` 回给前端表格。CLI 的 `lqs query` 走同一服务层；更换引擎只替换 `WorkerFactory`，Web 与 CLI 不受影响。`internal/service` 属内部实现，不是公开契约。配置持久化在 Web 壳层（用户配置目录 `os.UserConfigDir()/lqs/config.json`，权限 0600，`LQS_CONFIG` 可覆盖）；`GET /api/config` 不回显 token 明文，查询请求留空地址/token 时回退到已保存配置。Web 服务只允许本机访问。它不改变 `client` 包的库契约。
+
+### Web 壳层本地 API（应用内部，不属于 `client` 公开契约）
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `GET` / `POST` | `/api/config` | 读取/更新本机配置；GET 不回显 token，POST 用 `__CLEAR__` 清除 token |
+| `POST` | `/api/query` | 执行一条只读查询；成功与失败都会写入历史 |
+| `GET` | `/api/history?limit=50` | 按时间倒序读取历史；`limit` 默认 50、上限 500 |
+| `DELETE` | `/api/history/<id>` | 删除单条历史 |
+| `DELETE` | `/api/history` | 清空全部历史 |
+
+`lqs serve` 启动时自动用纯 Go SQLite（`modernc.org/sqlite`，零 CGO）创建 `os.UserConfigDir()/lqs/history.sqlite3`，权限 0600，可用 `LQS_HISTORY_DB` 覆盖；只保留最近 500 条。每条历史包含 `id` / `created_at` / `sql` / `ok` / `row_count` / `truncated` / `duration_ms` / `error` / `attachments`（仅 alias/type）。token、附件 path/sheet/range/header、允许根目录与数据源凭据不得入库；已知敏感串会从入库的 SQL 与错误文本中替换为 `[已脱敏]`。这些 API 仅供内嵌单页调试使用，宿主不得依赖它们作为业务接口。
 
 ## 2. Go module 公开 exports（`client` 包）
 
 | 符号 | 用途 |
 | --- | --- |
 | `Worker` | 只读查询能力接口：`Query(ctx, WorkerQueryRequest) (*WorkerQueryResult, error)` |
-| `Client` | `/v1/query` HTTP 客户端；字段 `BaseURL` / `Token` / `HTTPClient`，地址只允许本机 |
-| `QuackClient` | 直连官方 DuckDB CLI 的 Quack 服务（纯 Go ADBC）；字段 `URI` / `Token` / `AllowedFileRoots` / `Timeout`，URI 只允许 `localhost` / `127.0.0.1` / `::1` |
+| `QuackClient` | 纯 Go ADBC 客户端，连官方 DuckDB CLI 的 Quack 服务；字段 `URI` / `Token` / `AllowedFileRoots` / `Timeout` |
 | `WorkerQueryRequest` | `sql` / `attachments` / `max_rows` / `timeout_ms` |
-| `WorkerAttachment` | `alias` / `type` / `path` / `dsn` / `user` / `password` / `query` / `sheet` / `range` / `header` / `materialize` |
+| `WorkerAttachment` | `alias` / `type` / `path` / `sheet` / `range` / `header` |
 | `WorkerQueryResult` | `columns` / `rows` / `row_count` / `truncated` / `duration_ms` |
-| `WorkerError` | `Status` / `Code` / `Message`，用于区分「危险 SQL 被拒」与服务故障 |
+| `WorkerError` | `Status` / `Code` / `Message`，用于区分「危险 SQL 被拒」与引擎故障 |
 | `QueryResult` / `ResultColumn` | 与 go-tab `backend/mount.QueryResult` 对齐的列描述（`field` / `title` / `type`） |
 | `AdaptWorkerResult` | 把 `WorkerQueryResult` 转成可直接给表格组件消费的 `QueryResult` |
 
-`client` 包在 `CGO_ENABLED=0` 下可编译；`internal/*` 与 `cmd/*` 是服务端实现，不属于公开契约。
+`client` 包整体纯 Go、`CGO_ENABLED=0` 可编译；`internal/*` 与 `cmd/*` 不属于公开契约。
 
-## 3. HTTP 端点
+## 3. QuackClient 行为
 
-- `GET /healthz`：返回 `{"code":0,"message":"ok","data":{"ok":true,"version":"<DuckDB 版本>"}}`。
-- `POST /v1/query`：请求体上限 2 MiB，`Content-Type: application/json`，拒绝未知字段。
+- `URI` 只放行 `localhost` / `127.0.0.1` / `::1`（`validateQuackURI`），避免 SSRF 与 token 外发到任意主机。
+- SQL 先经 `internal/sqlguard` 校验（纯 Go 守卫，禁写操作与 `read_*` 文件读取函数）；不通过则返回 `WorkerError{Status:400}`。
+- 每次查询新建 ADBC database/connection/statement；附件先注册成临时表或视图，再执行查询。
+- 结果按 `max_rows` 截断，`truncated=true` 标记；列来自 Arrow schema，值适配成 Go 原生类型。
+- `AllowedFileRoots` 限制附件路径必须位于允许根目录内，防止读取任意本地文件。
 
-认证：`Authorization: Bearer <token>`，token 由 `DUCKDB_WORKER_TOKEN` 配置；为空时不鉴权（仅限本机开发）。服务默认只监听 `127.0.0.1:9010`，不对公网暴露。
-
-### 请求体
-
-```json
-{
-  "sql": "SELECT * FROM dataset",
-  "extensions": ["excel"],
-  "attachments": [
-    {
-      "alias": "dataset",
-      "type": "xlsx",
-      "path": "/srv/lqs/data/published.xlsx",
-      "sheet": "Sheet1",
-      "range": "A1:D5",
-      "header": true
-    }
-  ],
-  "max_rows": 5000,
-  "timeout_ms": 30000
-}
-```
-
-| 字段 | 说明 |
-| --- | --- |
-| `sql` | 单条只读 `SELECT` / `WITH` |
-| `extensions` | 需要 `LOAD` 的扩展名；附件也会自动推导所需扩展 |
-| `attachments[].alias` | 查询里引用的表名/视图名，必须是合法标识符 |
-| `attachments[].type` | 见第 4 节 |
-| `attachments[].path` | 本地文件绝对路径；只能由附件声明，并受 `DUCKDB_FILE_ROOTS` 限制 |
-| `attachments[].dsn` / `user` / `password` | 跨源附件的连接信息；`user` / `password` 会拼进连接串，调用方负责不在日志与 prompt 中回显 |
-| `attachments[].query` | 跨源附件在源端执行的只读 `SELECT` / `WITH`；SQL Server 等 ODBC 附件必填 |
-| `attachments[].sheet` / `range` / `header` | `read_xlsx` 选项；`range` 形如 `A1:D5`，`header` 默认为 `false` |
-| `attachments[].materialize` | ODBC 附件为 `true` 时用 `CREATE TABLE` 落地结果，否则注册为视图 |
-| `max_rows` / `timeout_ms` | 单次返回行数上限与超时；缺省取服务端配置 |
-
-### 响应体
-
-成功：
-
-```json
-{
-  "code": 0,
-  "message": "ok",
-  "data": {
-    "columns": ["region", "amount"],
-    "rows": [{"region": "华东", "amount": 3200.75}],
-    "row_count": 1,
-    "truncated": false,
-    "duration_ms": 12
-  }
-}
-```
-
-失败：`code` 非 0、`message` 为原因，`data` 省略。
-
-| HTTP 状态 | 含义 |
-| --- | --- |
-| 400 | 请求体非法，或只读守卫拒绝（`only read-only SELECT/WITH queries are allowed`）、附件参数非法 |
-| 401 / 403 | token 缺失或不匹配 |
-| 429 | 并发队列已满 |
-| 500 / 503 | 引擎故障或健康检查失败 |
-| 504 | 查询超时 |
-
-## 4. 附件类型
+### 附件类型（Quack 路线）
 
 | type | 展开方式 | 扩展 |
 | --- | --- | --- |
-| `xlsx` / `excel` | `CREATE TABLE <alias> AS SELECT * FROM read_xlsx(<path>, sheet=..., range=..., header=<bool>, stop_at_empty=false)` | `excel` |
+| `xlsx` / `excel` | `CREATE OR REPLACE TEMP TABLE <alias> AS SELECT * FROM read_xlsx(<path>, sheet=..., range=..., header=<bool>, stop_at_empty=false)` | `excel` |
 | `parquet` | `read_parquet(<path>)` | 无（内建） |
-| `mysql` | `ATTACH ... (TYPE mysql, READ_ONLY)` | `mysql` |
-| `postgres` / `postgresql` | `ATTACH ... (TYPE postgres)` | `postgres_scanner` |
-| `mssql` / `sqlserver` | `CREATE VIEW ... AS SELECT * FROM odbc_query(<dsn>, <query>)`，可选 `materialize` | `odbc_scanner`（随包 musl 版 + Microsoft ODBC Driver 18） |
-| `odbc` / `dm` / `dameng` | 源端 `SELECT/WITH` 结果注册成 `alias` 视图，可选 `materialize` | `odbc_scanner` |
-| `duckdb` | `ATTACH ... (READ_ONLY)` | 无 |
 
-`xlsx` 分支显式写出 `header` 与 `stop_at_empty = false`，避免 DuckDB 按首行宽度猜列数、或遇到美化表里的空行提前停止。
+文件路径只能由 `attachments` 声明；SQL 正文里的 `read_xlsx(...)` / `read_parquet(...)` 等文件读取函数由守卫拒绝。跨源附件（mysql/postgres/mssql/odbc）不属于 Quack 客户端契约。
 
-## 5. SQL 守卫（信任模型）
+## 4. SQL 守卫（信任模型）
 
-- 调用方默认是可信的数据开发角色，具备 BI 的数据源权限；SQL 正文允许 `SELECT` / `WITH` / `ATTACH` / `LOAD` / `DETACH` 及多语句组合，以便直接使用数据库扩展接入数据源。
-- 仍禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；SQL 正文里的 `read_*` 文件读取函数仍拒绝，文件路径只能由 `attachments` 声明并受 `DUCKDB_FILE_ROOTS` 限制。
-- 数据源凭据不得明文写在 SQL 正文里，应由宿主侧凭据管理注入，避免进入 AI 上下文、prompt 与日志。
-- `client` 侧的 `validateWorkerURL` / `validateQuackURI` 只放行本机地址，避免 SSRF 与 token 外发。
-- `QuackClient` 与 worker 复用同一份 `internal/sqlguard` 守卫，行为保持一致。
+- 调用方默认是可信的数据开发角色。SQL 正文允许 `SELECT` / `WITH` / `LOAD` / `ATTACH` / `DETACH` 及多语句组合。
+- 禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；SQL 正文里的 `read_*` 文件读取函数一律拒绝，路径只能由附件声明。
+- 数据源凭据不得明文写在 SQL 正文里，避免进入 AI 上下文、prompt 与日志。
+- `client` 侧的 `validateQuackURI` 只放行本机地址，避免 token 外发。
 
-## 6. 兼容性与变更流程
+## 5. 兼容性与变更流程
 
 - 请求/响应字段、附件类型与状态语义以本文件为准；新增字段只能向后兼容地追加，删除或改义须升大版本。
 - 契约变更顺序：改 `docs/contract.md` → 实现 → Lqs 发版 → 宿主升级 `go get` 版本 → 宿主全量验证。
 - 宿主侧不得依赖 `internal/*`、`cmd/*` 或 `Makefile` 的具体目标名。
 
-## 7. 已知限制（v1）
+## 6. 已知限制
 
-- `client.Client` 只放行本机 HTTP 地址；`client.QuackClient` 只放行本机 Quack URI。若分析引擎部署在另一台机器，需要先在本文件定义远端访问与 TLS/token 契约，再放开校验。
-- `QuackClient` 把附件路径原样交给服务端解析，因此客户端与 Quack 服务端需同机、共享同一路径。
-- musl 动态加载器与 musl 版 C++ 运行时都不在官方 CLI 压缩包内；按第 8 节由 Lqs 构建期从同一 Alpine 分支官方包提取并随包，构建机需能访问 Alpine CDN。加载器可用 `-loader-from` 指定本地文件覆盖；不随包提供 C++ 运行时会回落到宿主机的 glibc 版本，老旧 Linux 上可能加载失败。
-- CLI + 真实 XLSX 附件的端到端验证尚未完成；当前端到端基线是内存 worker + DuckDB 驱动。
-- 第 8 节的平台产物包与部署守护只定义了契约与产物结构，Linux 目标机上的端到端启停尚未实测。
+- `QuackClient` 只放行本机 Quack 服务；若分析引擎部署在另一台机器，需先在本文件定义远端访问与 TLS/token 契约，再放开校验。
+- Quack 客户端把附件路径原样交给服务端解析，因此客户端与 Quack 服务需同机、共享同一路径。
+- 仅支持 xlsx/parquet 附件；跨源查询不在本契约范围。
 
-## 8. 平台产物包与部署守护（可选，v1 追加）
+## 7. 平台产物包与部署守护
 
 宿主发行包**可以**把 Lqs 的 `make cli-bundle PLATFORM=<platform>` 产物一并带上。这是可选能力：不带时宿主行为不变，分析查询能力需另行部署。
 
-### 8.1 包结构
+### 7.1 包结构
 
 `cli-bundle` 产出 `<repo>/dist/duckdb-cli-v<version>-<platform>.tar.gz`，解压后顶层为：
 
 | 路径 | 说明 |
 | --- | --- |
-| `lqs.env` | 自描述清单：`LQS_PLATFORM` / `LQS_DUCKDB_VERSION` / `LQS_CLI` / `LQS_EXT_DIR` / `LQS_LOADER` / `LQS_LIB_DIR` / `LQS_ODBC_CONF`（后三项可为空）；路径值均为包内相对路径 |
+| `lqs.env` | 自描述清单：`LQS_PLATFORM` / `LQS_DUCKDB_VERSION` / `LQS_CLI` / `LQS_EXT_DIR` / `LQS_LOADER` / `LQS_LIB_DIR` / `LQS_ODBC_CONF`；路径值均为包内相对路径 |
 | `bin/duckdb/v<version>/<platform>/duckdb` | 官方 DuckDB CLI（musl 平台为 musl 动态链接二进制） |
-| `bin/duckdb/v<version>/<platform>/ld-musl-<arch>.so.1` | musl 动态加载器，仅 musl 平台存在；由下载器自动从 Alpine 官方包提取，可用 `-loader-from` 覆盖 |
-| `lib/duckdb/v<version>/<platform>/` | musl 运行时：C++ 运行时、unixODBC、krb5 与 Microsoft ODBC Driver 18，仅 musl 平台存在；文件名与 `DT_NEEDED` 一致，取自同一 Alpine 分支或 Microsoft 官方 apk |
-| `etc/odbcinst.ini` | unixODBC 驱动注册，仅 musl 平台存在；驱动名只写随包 SONAME，不写构建机绝对路径 |
-| `licenses/` | 随包第三方许可证与声明；Microsoft ODBC 驱动为专有软件，二进制只在构建期下载，不进版本库 |
-| `extensions/duckdb/v<version>/<platform>/*.duckdb_extension` | 离线扩展（quack / httpfs / excel / mysql / postgres_scanner / odbc_scanner） |
+| `bin/duckdb/v<version>/<platform>/ld-musl-<arch>.so.1` | musl 动态加载器，仅 musl 平台存在；由 `cmd/fetch-cli` 自动从 Alpine 官方包提取 |
+| `lib/duckdb/v<version>/<platform>/` | musl 运行时：C++ 运行时等，仅 musl 平台存在 |
+| `etc/odbcinst.ini` | unixODBC 驱动注册，仅 musl 平台存在 |
+| `licenses/` | 随包第三方许可证与声明 |
+| `extensions/duckdb/v<version>/<platform>/*.duckdb_extension` | 离线扩展（默认 `quack` / `httpfs` / `excel`） |
 
 平台名沿用 DuckDB 官方目录名：`osx_arm64`、`linux_amd64`、`linux_arm64`、`linux_amd64_musl`、`linux_arm64_musl`、`windows_amd64`。
 
-`LQS_LIB_DIR` 指向上表 `lib/duckdb/...` 目录，`LQS_ODBC_CONF` 指向 `etc/odbcinst.ini`，二者都是向后兼容追加的可选字段。musl 平台的 CLI 与离线扩展除 `libc.musl-*`（由随包加载器自身提供）外，还动态依赖 `libstdc++.so.6` 与 `libgcc_s.so.1`；`odbc_scanner` 与 Microsoft ODBC 驱动还需要 unixODBC、krb5 等库，均须随包提供 musl 版本，避免回落到宿主机 glibc-linked 且版本偏旧的副本。非 musl 平台可省略这些字段或留空；不含这些字段的旧包，宿主按「不提供随包库」处理，行为不变。
-
-### 8.2 引擎选择优先级
+### 7.2 引擎选择优先级
 
 部署守护按顺序选引擎，命中即用；全部未命中则跳过分析能力，不影响宿主主程序：
 
@@ -163,20 +110,106 @@ Lqs 自带的分析服务是**独立进程**；宿主进程内不链接 `libduck
 2. `PATH` 中可执行的 `duckdb`；
 3. 随包内置的 `bin/duckdb/v<version>/<platform>/duckdb`。
 
-musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <duckdb> ...` 启动；不带加载器则要求目标机已装 musl libc，否则启动失败并如实报错。
+musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <duckdb> -cmd "..."` 启动，其中 `-cmd` 包含 `CALL quack_serve('quack:127.0.0.1:9494', token => '<token>', allow_other_hostname => true)`；不带加载器则要求目标机已装 musl libc，否则启动失败并如实报错。
 
-`LQS_LIB_DIR` 非空且目录存在时，守护须把该目录加入 musl 加载器的库搜索路径（如 `LD_LIBRARY_PATH`）；`LQS_ODBC_CONF` 非空且文件存在时，守护须把该路径写入 `ODBCINSTINI`。两者只作用于分析引擎进程，不得影响宿主主进程；宿主须把这些字段纳入与 `LQS_CLI` / `LQS_EXT_DIR` / `LQS_LOADER` 相同的包内相对路径校验。字段为空时按原行为启动，目标机缺库则如实报错。
+`LQS_LIB_DIR` 非空且目录存在时，守护须把该目录加入 musl 加载器的库搜索路径；`LQS_ODBC_CONF` 非空且文件存在时写入 `ODBCINSTINI`。两者只作用于分析引擎进程，不得影响宿主主进程。
 
-### 8.3 启用与认证
+### 7.3 启用与认证
 
-- 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有该目录或文件时守护不启动任何额外进程。
-- 服务只监听回环地址；v1 的 Quack 端口固定为 CLI `-serve` 默认的 `9494`，改端口需先在本节定义 CLI 参数映射再发版。
-- token 由 `LQS_QUACK_TOKEN` 注入，**为空时 fail-closed，不启动服务**；为便于拼进 DuckDB `CREATE SECRET` 语句，token 字符集限定为字母、数字、下划线、点与连字符。
-- 扩展目录固定指向包内 `extensions/duckdb`，运行时不联网安装；随包运行时目录固定指向 `lqs.env` 声明的 `LQS_LIB_DIR`，ODBC 驱动注册指向 `LQS_ODBC_CONF`，运行时不联网下载系统库或驱动。
-- 宿主侧通过 `client.QuackClient` 用 `quack://localhost:9494` 访问；URI 只允许本机（见第 5 节）。
+- 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。
+- 服务**只监听回环地址** `127.0.0.1`，端口固定 `9494`；守护通过 `quack_serve('quack:127.0.0.1:9494', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。
+- token 由 `LQS_QUACK_TOKEN` 注入，**为空或全空白时 fail-closed，不启动服务**；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。
+- 扩展目录固定指向包内 `extensions/duckdb`，运行时不联网安装；运行时库目录指向 `lqs.env` 声明的 `LQS_LIB_DIR`，ODBC 注册指向 `LQS_ODBC_CONF`。
+- 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:9494` 访问；URI 只允许本机。
 
-### 8.4 变更顺序
+### 7.4 变更顺序
 
 包结构、`lqs.env` 字段、引擎优先级与启用条件都属契约；变更先改本文件、随 Lqs 发版，宿主再升级消费。宿主不得依赖包内未在本节声明的路径或文件名。
 
-`LQS_LIB_DIR` / `LQS_ODBC_CONF` 与 `lib/duckdb/...` / `etc/odbcinst.ini` / `licenses/` 属向后兼容追加：不含这些内容的旧包仍可被新宿主消费，忽略新字段的旧宿主仍可按原行为消费新包；删除或改义已有字段须升大版本。
+`LQS_LIB_DIR` / `LQS_ODBC_CONF` 与 `lib/duckdb/...` / `etc/odbcinst.ini` / `licenses/` 属向后兼容追加：不含这些内容的旧包仍可被新宿主消费；删除或改义已有字段须升大版本。
+
+### 7.5 GitHub Release 平台资产（初期不发布）
+
+`dist/` 只是本地构建目录，已被 `.gitignore` 忽略，不进入版本库。同一工作区可同时存在多个 DuckDB 版本与多个平台目录，例如 `dist/bin/duckdb/v<version>/<platform>/duckdb` 与 `dist/extensions/duckdb/v<version>/<platform>/`；但 Release 资产按「一个 DuckDB 版本 + 一个平台」拆分，不上传整个 `dist/` 目录，也不把多个平台塞进同一个 tarball。
+
+初期阶段**不发布** DuckDB 平台资产；需要时由本地 `make cli-bundle PLATFORM=<platform>` 构建，或由宿主发行包按第 7 节约定携带。后续补发时遵守：
+
+- 资产名沿用 `duckdb-cli-v<version>-<platform>.tar.gz`；Lqs 版本由 Release tag 标识，DuckDB 版本由资产名与 `lqs.env` 标识。
+- 同一个 Lqs Release tag 下可挂多个平台资产，每个资产内只含对应平台的 `lqs.env`、CLI、扩展与许可证。连续构建多个平台时 `dist/lqs.env` 会被重写，但各 tarball 是当场生成的，内容仍与各自平台一致。
+- GitHub 限制：单个 Release 资产必须小于 2 GiB，单个 Release 最多 1000 个资产，总大小不受限制；建议同时上传 `SHA256SUMS`。
+- 发布前必须核对第三方许可证：DuckDB 核心/CLI 为 MIT，需随包保留版权与许可声明；musl 平台包含 Microsoft ODBC Driver 18 专有二进制及 EULA，未确认再分发条款前不得公开发布该资产。首批可只发布 `osx_arm64` / `linux_amd64` / `linux_arm64` 等非 musl 平台。
+- 平台包是否发布、何时发布不属于运行契约；宿主不得因缺少某个 Release 资产而改变行为，仍按 7.2 的引擎选择优先级处理。
+
+## 8. 服务器自动发现
+
+Lqs 提供本机 DuckDB Quack 服务器的自动发现能力，供宿主在「填写连接信息」之外提供「从已发现列表选择」的交互。发现是**只读探测**，不修改任何运行中的服务。
+
+### 8.1 发现来源
+
+发现结果分两类：
+
+| 类型 | 来源 | 说明 |
+| --- | --- | --- |
+| `running` | 端口扫描 | 对本机回环地址的候选端口发 `GET /`，靠响应体含 `"DuckDB Quack RPC endpoint"` 特征串判定为 Quack 服务；**无需 token** 即可识别是否在运行 |
+| `potential` | 路径扫描 | 在指定目录下（默认当前目录与可执行文件所在目录）搜索 `lqs.env`，按第 7 节契约解析出可由 `lqs daemon` 启动的潜在引擎 |
+
+端口扫描的候选端口：`9494` 始终排最前；可追加 `Ports` 列表或 `PortRange` 范围。HTTP 客户端**不走环境代理**（`Proxy: nil`），避免 `http_proxy` 干扰本机回环判断。
+
+### 8.2 DiscoveredServer 实体
+
+```json
+{
+  "id": "running-127.0.0.1-9494",
+  "type": "running",
+  "name": "Quack @ 127.0.0.1:9494",
+  "reachable": true,
+  "address": "127.0.0.1",
+  "port": 9494,
+  "uri": "quack://127.0.0.1:9494",
+  "version": "v2.0.1",
+  "token_required": true,
+  "discovered_at": "2026-12-13T13:30:32+08:00"
+}
+```
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | string | 唯一标识：`running-<addr>-<port>` 或 `potential-<env绝对路径>` |
+| `type` | string | `running`（已在运行）或 `potential`（可由 daemon 启动） |
+| `name` | string | 展示名 |
+| `reachable` | bool | 是否可达（running 为 true，potential 为 false） |
+| `address` / `port` / `uri` | string/int/string | 仅 running：连接信息，`uri` 形如 `quack://127.0.0.1:9494` |
+| `version` | string | 仅 running 且提供了有效 token 时填充：`SELECT version()` 结果 |
+| `cli_path` / `env_path` / `ext_dir` / `platform` / `duckdb_version` | string | 仅 potential：从 `lqs.env` 解析的引擎信息 |
+| `token_required` | bool | 始终 true（Quack 服务需要 token） |
+| `error` | string | 探测失败时的错误信息，可选 |
+| `discovered_at` | string | 发现时间（RFC3339） |
+
+宿主拿到 `uri` 后，可直接填入 QuackClient 的连接配置；token 仍由用户另行提供或从已保存配置读取。
+
+### 8.3 HTTP 端点
+
+`GET /api/discover` 查询参数（全部可选）：
+
+| 参数 | 说明 |
+| --- | --- |
+| `ports` | 逗号分隔端口列表，如 `9494,9500` |
+| `port_range` | 端口范围，如 `9490-9500` |
+| `scan_paths` | 逗号分隔扫描目录 |
+| `scan_depth` | 路径扫描深度，默认 3 |
+| `timeout_ms` | 单端口探测超时，默认 500 |
+| `token` | 可选，用此 token 探测运行中服务器版本 |
+
+响应：`{"ok": true, "servers": [...]}`
+
+### 8.4 CLI 子命令
+
+`lqs discover [flags]` 输出 JSON 格式的发现列表，便于脚本化调试：
+
+```bash
+lqs discover --ports 9494,9500 --scan-paths . --token my-token
+```
+
+### 8.5 变更顺序
+
+发现来源、`DiscoveredServer` 字段、端点参数均属契约；新增字段只能向后兼容追加，删除或改义须升大版本。宿主不得依赖 `internal/discovery` 的内部实现。

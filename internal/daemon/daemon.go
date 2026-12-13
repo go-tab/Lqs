@@ -1,0 +1,211 @@
+package daemon
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/go-tab/lqs/client"
+)
+
+const (
+	defaultPort         = 9494
+	defaultReadyTimeout = 30 * time.Second
+	defaultRetryDelay   = 2 * time.Second
+	defaultHealthPeriod = 5 * time.Second
+)
+
+// Config 是守护进程的运行配置。
+type Config struct {
+	Token        string        // Quack 认证 token；为空时 fail-closed
+	Port         int           // Quack 监听端口，默认 9494
+	ReadyTimeout time.Duration // 启动后等待就绪的超时
+	RetryDelay   time.Duration // 进程退出后重启前的等待
+	HealthPeriod time.Duration // 就绪后健康检查周期
+	Engine       *Engine       // 已解析的引擎；为空时调用 ResolveEngine
+}
+
+// Run 启动 Quack 服务并持续守护，直到 ctx 被取消。
+// token 为空时直接返回错误（fail-closed）。
+func Run(ctx context.Context, cfg Config) error {
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return fmt.Errorf("LQS_QUACK_TOKEN 为空，不启动 Quack 服务（fail-closed）")
+	}
+
+	eng := cfg.Engine
+	if eng == nil {
+		resolved, err := ResolveEngine()
+		if err != nil {
+			return err
+		}
+		eng = resolved
+	}
+
+	port := cfg.Port
+	if port <= 0 {
+		port = defaultPort
+	}
+	readyTimeout := cfg.ReadyTimeout
+	if readyTimeout <= 0 {
+		readyTimeout = defaultReadyTimeout
+	}
+	retryDelay := cfg.RetryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultRetryDelay
+	}
+	healthPeriod := cfg.HealthPeriod
+	if healthPeriod <= 0 {
+		healthPeriod = defaultHealthPeriod
+	}
+
+	log.Printf("lqs daemon: 引擎=%s 平台=%s 版本=%s 端口=%d", eng.CLI, eng.Platform, eng.DuckDBVersion, port)
+
+	restartCount := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			log.Printf("lqs daemon: 收到退出信号，停止守护")
+			return nil
+		}
+
+		if restartCount > 0 {
+			log.Printf("lqs daemon: 第 %d 次重启，等待 %v", restartCount, retryDelay)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(retryDelay):
+			}
+		}
+
+		cmd, err := startQuack(ctx, eng, token, port)
+		if err != nil {
+			log.Printf("lqs daemon: 启动失败: %v", err)
+			restartCount++
+			continue
+		}
+
+		// 等待就绪
+		if err := waitReady(ctx, port, token, readyTimeout); err != nil {
+			log.Printf("lqs daemon: 就绪超时，终止进程: %v", err)
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			restartCount++
+			continue
+		}
+
+		log.Printf("lqs daemon: Quack 服务就绪 :%d", port)
+		restartCount = 0
+
+		// 等待进程退出（异常退出会走到这里）
+		exitErr := cmd.Wait()
+		if ctx.Err() != nil {
+			log.Printf("lqs daemon: 上下文取消，进程已退出")
+			return nil
+		}
+		if exitErr != nil {
+			log.Printf("lqs daemon: 进程异常退出: %v", exitErr)
+		} else {
+			log.Printf("lqs daemon: 进程退出（exit 0）")
+		}
+		restartCount++
+	}
+}
+
+// startQuack 以 Quack 服务方式启动 DuckDB CLI。
+// musl 平台用加载器启动动态链接的 CLI；其余平台直接执行。
+func startQuack(ctx context.Context, eng *Engine, token string, port int) (*exec.Cmd, error) {
+	args := buildQuackArgs(eng, token, port)
+
+	var cmd *exec.Cmd
+	if eng.Loader != "" {
+		// musl 平台：ld-musl-<arch>.so.1 <duckdb> -cmd ... -serve ...
+		cmd = exec.CommandContext(ctx, eng.Loader, append([]string{eng.CLI}, args...)...)
+	} else {
+		cmd = exec.CommandContext(ctx, eng.CLI, args...)
+	}
+
+	// 保持 stdin 打开，避免 CLI 因 stdin EOF 退出。
+	// 用 OS 级管道：子进程持有读端，父进程持有写端且永不关闭，
+	// 子进程读 stdin 将永久阻塞而不会收到 EOF。
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stdin = pr
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	// 运行环境：musl 运行时库目录与 ODBC 驱动注册只作用于引擎进程。
+	cmd.Env = os.Environ()
+	if eng.LibDir != "" {
+		cmd.Env = append(cmd.Env, "LD_LIBRARY_PATH="+eng.LibDir)
+	}
+	if eng.ODBCConf != "" {
+		cmd.Env = append(cmd.Env, "ODBCINSTINI="+eng.ODBCConf)
+	}
+
+	// 新进程组，便于整体终止
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
+		return nil, err
+	}
+	// 子进程已拿到读端的副本，父进程关闭自己的读端避免泄漏；
+	// 写端 pw 保持打开，直到守护进程退出时由操作系统回收。
+	_ = pr.Close()
+	_ = pw // 保持引用，避免被编译器优化
+	return cmd, nil
+}
+
+// buildQuackArgs 构造 DuckDB CLI 的启动参数。
+// -cmd 设置扩展目录、加载 quack/excel、用 quack_serve 显式绑定 127.0.0.1:port。
+// 用 quack_serve 函数而非 -serve 参数，是因为后者默认绑定 localhost（IPv6 ::1），
+// 在仅 IPv4 的环境下客户端无法连接；显式指定 127.0.0.1 确保 IPv4 可用。
+// allow_other_hostname 允许绑定非 localhost 地址（契约要求只监听回环）。
+func buildQuackArgs(eng *Engine, token string, port int) []string {
+	var cmdParts []string
+	if eng.ExtDir != "" {
+		cmdParts = append(cmdParts, fmt.Sprintf("SET extension_directory='%s'", eng.ExtDir))
+	}
+	cmdParts = append(cmdParts,
+		"LOAD quack",
+		"LOAD excel",
+		fmt.Sprintf("CALL quack_serve('quack:127.0.0.1:%d', token => '%s', allow_other_hostname => true)", port, token),
+	)
+	cmdSQL := strings.Join(cmdParts, "; ") + ";"
+
+	return []string{
+		"-cmd", cmdSQL,
+	}
+}
+
+// waitReady 反复尝试连接 Quack 服务并执行 SELECT 1，直到成功或超时。
+func waitReady(ctx context.Context, port int, token string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	worker := &client.QuackClient{
+		URI:   fmt.Sprintf("quack://127.0.0.1:%d", port),
+		Token: token,
+	}
+	for {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("等待 Quack 服务就绪超时（%v）", timeout)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		_, err := worker.Query(queryCtx, client.WorkerQueryRequest{SQL: "SELECT 1"})
+		cancel()
+		if err == nil {
+			return nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}

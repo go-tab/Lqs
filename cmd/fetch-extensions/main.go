@@ -1,9 +1,13 @@
+// Command fetch-extensions 按 DuckDB 版本/平台从官方仓库下载预编译扩展，产出离线目录。
+//
+// 本工具是纯 Go 下载器：不链接 DuckDB 引擎、不需要 CGO。版本号由 -version 显式传入
+// （与 fetch-cli 的 DUCKDB_VERSION_DIR 一致），扩展是否可 LOAD 由目标机上的 CLI 在启动时验证，
+// 下载阶段只做 HTTP 获取与落盘，不打开数据库。
 package main
 
 import (
 	"archive/tar"
 	"compress/gzip"
-	"database/sql"
 	"flag"
 	"fmt"
 	"io"
@@ -14,8 +18,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	_ "github.com/duckdb/duckdb-go/v2"
 )
 
 type knownExtension struct {
@@ -24,32 +26,12 @@ type knownExtension struct {
 }
 
 var knownExtensions = map[string]knownExtension{
-	"mysql": {
-		file: "mysql_scanner",
-		url:  coreURL("mysql_scanner"),
-	},
-	"postgres_scanner": {
-		file: "postgres_scanner",
-		url:  coreURL("postgres_scanner"),
-	},
-	"excel": {
-		file: "excel",
-		url:  coreURL("excel"),
-	},
-	// Quack server + httpfs: needed by the standalone DuckDB CLI analysis service.
-	"quack": {
-		file: "quack",
-		url:  coreURL("quack"),
-	},
-	"httpfs": {
-		file: "httpfs",
-		url:  coreURL("httpfs"),
-	},
-	// ODBC scanner ships in the core repository from DuckDB v2.0.1.
-	"odbc": {
-		file: "odbc_scanner",
-		url:  coreURL("odbc_scanner"),
-	},
+	"mysql":            {file: "mysql_scanner", url: coreURL("mysql_scanner")},
+	"postgres_scanner": {file: "postgres_scanner", url: coreURL("postgres_scanner")},
+	"excel":            {file: "excel", url: coreURL("excel")},
+	"quack":            {file: "quack", url: coreURL("quack")},
+	"httpfs":           {file: "httpfs", url: coreURL("httpfs")},
+	"odbc":             {file: "odbc_scanner", url: coreURL("odbc_scanner")},
 }
 
 func coreURL(name string) func(version, platform string) string {
@@ -60,14 +42,19 @@ func coreURL(name string) func(version, platform string) string {
 
 func main() {
 	target := flag.String("dir", "extensions", "extension root directory")
-	list := flag.String("extensions", "mysql,postgres_scanner,excel,quack,httpfs,odbc",
-		"comma-separated extensions; append @community for community extensions")
+	list := flag.String("extensions", "quack,httpfs,excel", "comma-separated built-in extension names")
 	platform := flag.String("platform", hostPlatform(), "target platform, e.g. linux_amd64, linux_arm64, osx_arm64")
-	verifyLoad := flag.Bool("verify-load", true, "try LOAD after download (host platform only)")
+	version := flag.String("version", "", "DuckDB version directory, e.g. v2.0.1 (required)")
 	odbcURL := flag.String("odbc-url", "", "override the ODBC extension download URL")
 	bundle := flag.String("bundle", "", "optional .tar.gz output containing the version/platform tree")
 	flag.Parse()
 
+	if strings.TrimSpace(*version) == "" {
+		log.Fatal("-version 不能为空，请传入与 CLI 一致的 DuckDB 版本目录（如 v2.0.1）")
+	}
+	if !validVersion(*version) {
+		log.Fatalf("版本号不合法：%q（应形如 v2.0.1）", *version)
+	}
 	if err := validatePlatform(*platform); err != nil {
 		log.Fatal(err)
 	}
@@ -79,59 +66,31 @@ func main() {
 		log.Fatalf("create extension dir: %v", err)
 	}
 
-	db, err := sql.Open("duckdb", "")
-	if err != nil {
-		log.Fatalf("open duckdb: %v", err)
-	}
-	defer db.Close()
+	fmt.Printf("duckdb %s, target platform %s\n", *version, *platform)
 
-	var version string
-	if err := db.QueryRow("SELECT version()").Scan(&version); err != nil {
-		log.Fatalf("read duckdb version: %v", err)
-	}
-	if _, err := db.Exec("SET extension_directory = " + quoteString(absolute)); err != nil {
-		log.Fatalf("set extension_directory: %v", err)
-	}
-
-	host := hostPlatform()
-	fmt.Printf("duckdb %s, target platform %s\n", version, *platform)
-
-	downloaded := make([]knownExtension, 0)
+	downloaded := 0
 	for _, raw := range strings.Split(*list, ",") {
-		spec := strings.TrimSpace(raw)
-		if spec == "" {
+		name := strings.TrimSpace(raw)
+		if name == "" {
 			continue
 		}
-		name, source := splitExtension(spec)
-
-		if extension, ok := knownExtensions[name]; ok && source == "" {
-			url := extension.url(version, *platform)
-			if name == "odbc" && *odbcURL != "" {
-				url = *odbcURL
-			}
-			dest := filepath.Join(absolute, version, *platform, extension.file+".duckdb_extension")
-			if err := downloadToFile(url, dest); err != nil {
-				log.Fatalf("download %s: %v", name, err)
-			}
-			downloaded = append(downloaded, extension)
-			fmt.Printf("downloaded %-16s -> %s\n", name, dest)
-			continue
+		extension, ok := knownExtensions[name]
+		if !ok {
+			log.Fatalf("未知内置扩展 %q；可用：%s", name, strings.Join(sortedKnownExtensions(), ", "))
 		}
-
-		if *platform != host {
-			log.Fatalf("cannot install %q for %s on a %s host; only the built-in extension list supports cross-platform download", spec, *platform, host)
+		url := extension.url(*version, *platform)
+		if name == "odbc" && *odbcURL != "" {
+			url = *odbcURL
 		}
-		if err := installOnHost(db, spec, *odbcURL); err != nil {
-			log.Fatalf("install %s: %v", spec, err)
+		dest := filepath.Join(absolute, *version, *platform, extension.file+".duckdb_extension")
+		if err := downloadToFile(url, dest); err != nil {
+			log.Fatalf("download %s: %v", name, err)
 		}
+		downloaded++
+		fmt.Printf("downloaded %-16s -> %s\n", name, dest)
 	}
-
-	if *verifyLoad && *platform == host {
-		for _, extension := range downloaded {
-			if _, err := db.Exec("LOAD " + extension.file); err != nil {
-				log.Printf("WARNING: downloaded %s but LOAD failed: %v", extension.file, err)
-			}
-		}
+	if downloaded == 0 {
+		log.Fatal("-extensions 至少指定一个内置扩展")
 	}
 
 	fmt.Printf("extension directory: %s\n", absolute)
@@ -147,42 +106,24 @@ func main() {
 	}
 }
 
-func installOnHost(db *sql.DB, spec, odbcURL string) error {
-	name := ""
-	install := ""
-	cleanup := func() {}
-
-	switch {
-	case strings.HasPrefix(spec, "http://") || strings.HasPrefix(spec, "https://"):
-		url := spec
-		if strings.Contains(url, "odbc_scanner") && odbcURL != "" {
-			url = odbcURL
-		}
-		local, localCleanup, err := downloadExtension(url)
-		if err != nil {
-			return err
-		}
-		name, install, cleanup = nameFromURL(url), "INSTALL "+quoteString(local), localCleanup
-	case strings.HasSuffix(spec, ".duckdb_extension"):
-		if _, err := os.Stat(spec); err != nil {
-			return err
-		}
-		name, install = nameFromURL(spec), "INSTALL "+quoteString(spec)
-	default:
-		extensionName, source := splitExtension(spec)
-		name = extensionName
-		install = "INSTALL " + extensionName
-		if source != "" {
-			install += " FROM " + source
+func validVersion(value string) bool {
+	if !strings.HasPrefix(value, "v") || len(value) < 4 {
+		return false
+	}
+	for _, r := range value[1:] {
+		if (r < '0' || r > '9') && r != '.' {
+			return false
 		}
 	}
-	defer cleanup()
+	return true
+}
 
-	if _, err := db.Exec(install); err != nil {
-		return err
+func sortedKnownExtensions() []string {
+	names := make([]string, 0, len(knownExtensions))
+	for name := range knownExtensions {
+		names = append(names, name)
 	}
-	fmt.Printf("installed %s\n", name)
-	return nil
+	return names
 }
 
 func downloadToFile(url, dest string) error {
@@ -223,20 +164,6 @@ func downloadToFile(url, dest string) error {
 		return err
 	}
 	return os.Rename(temporary, dest)
-}
-
-func downloadExtension(url string) (string, func(), error) {
-	directory, err := os.MkdirTemp("", "duckdb-extension-*")
-	if err != nil {
-		return "", func() {}, err
-	}
-	cleanup := func() { _ = os.RemoveAll(directory) }
-	local := filepath.Join(directory, nameFromURL(url)+".duckdb_extension")
-	if err := downloadToFile(url, local); err != nil {
-		cleanup()
-		return "", func() {}, err
-	}
-	return local, cleanup, nil
 }
 
 func writeBundle(root, dest string) error {
@@ -310,18 +237,4 @@ func nameFromURL(value string) string {
 	base = strings.TrimSuffix(base, ".gz")
 	base = strings.TrimSuffix(base, ".duckdb_extension")
 	return base
-}
-
-// splitExtension accepts "name" or "name@community".
-func splitExtension(value string) (string, string) {
-	name, source, found := strings.Cut(value, "@")
-	name = strings.TrimSpace(name)
-	if !found {
-		return name, ""
-	}
-	return name, strings.TrimSpace(source)
-}
-
-func quoteString(value string) string {
-	return `'` + strings.ReplaceAll(value, `'`, `''`) + `'`
 }

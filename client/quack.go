@@ -34,7 +34,7 @@ var _ Worker = (*QuackClient)(nil)
 func (c *QuackClient) Query(ctx context.Context, req WorkerQueryRequest) (*WorkerQueryResult, error) {
 	uri, err := validateQuackURI(c.URI)
 	if err != nil {
-		return nil, err
+		return nil, &WorkerError{Status: 400, Code: 1, Message: err.Error()}
 	}
 	if !sqlguard.IsReadOnlySQL(req.SQL) {
 		return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 含被禁止的写操作或文件读取函数"}
