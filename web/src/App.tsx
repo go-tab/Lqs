@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import Discovery from './components/Discovery'
 import QueryConsole from './components/QueryConsole'
 import Config from './components/Config'
@@ -11,8 +11,27 @@ const NAV_ITEMS: { key: Tab; label: string; icon: string; desc: string }[] = [
   { key: 'config', label: '连接配置', icon: '⚙️', desc: '持久化连接参数' },
 ]
 
+const VALID_TABS = new Set<Tab>(['discover', 'query', 'config'])
+
+function tabFromHash(): Tab {
+  const raw = window.location.hash.replace(/^#\/?/, '')
+  return VALID_TABS.has(raw as Tab) ? (raw as Tab) : 'discover'
+}
+
 export default function App() {
-  const [tab, setTab] = useState<Tab>('discover')
+  const [tab, setTab] = useState<Tab>(tabFromHash())
+
+  // 监听 hash 变化（浏览器前进/后退）
+  useEffect(() => {
+    const onHash = () => setTab(tabFromHash())
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  const go = (t: Tab) => {
+    window.location.hash = t
+    setTab(t)
+  }
 
   return (
     <div className="layout">
@@ -30,7 +49,7 @@ export default function App() {
             <button
               key={item.key}
               className={`nav-item ${tab === item.key ? 'active' : ''}`}
-              onClick={() => setTab(item.key)}
+              onClick={() => go(item.key)}
             >
               <span className="nav-icon">{item.icon}</span>
               <span className="nav-text">
@@ -51,7 +70,7 @@ export default function App() {
         {tab === 'discover' && (
           <Discovery
             onSelectURI={(uri) => {
-              setTab('query')
+              go('query')
               ;(window as any).__pendingURI = uri
             }}
           />

@@ -49,7 +49,7 @@ all: check
 
 # ===== 开发与运行 =====
 
-# make dev：前端开发模式——启动 Vite dev server（5173，/api 代理到 127.0.0.1:9080）。
+# make dev：前端开发模式——启动 Vite dev server（15183，/api 代理到 127.0.0.1:9080）。
 # 配合 make air 使用：一个终端 make air（Go 后端热重载），另一个终端 make dev（前端热更新）。
 ADDR ?= 127.0.0.1:9080
 dev:

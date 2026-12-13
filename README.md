@@ -181,7 +181,7 @@ lqs discover --port-range 9490-9500 --scan-paths /opt/lqs,. --token my-secret-to
 ### 快速开始
 
 ```bash
-make dev          # 开发模式：Go 后端(9080) + Vite HMR(5173)，前端改代码热更新
+make dev          # 前端：Vite HMR(15183)，/api 代理到 9080
 make serve        # 单二进制模式：构建前端内嵌后启动 lqs serve
 make build        # 产出 dist/lqs 二进制（含内嵌前端）
 ```
