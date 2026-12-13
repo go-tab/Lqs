@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -23,16 +24,19 @@ const (
 
 // Config 是守护进程的运行配置。
 type Config struct {
-	Token        string        // Quack 认证 token；为空时使用默认 token（内嵌服务免手动配置）
-	Port         int           // Quack 监听端口，默认 9495
-	ReadyTimeout time.Duration // 启动后等待就绪的超时
-	RetryDelay   time.Duration // 进程退出后重启前的等待
-	HealthPeriod time.Duration // 就绪后健康检查周期
-	Engine       *Engine       // 已解析的引擎；为空时调用 ResolveEngine
+	Token        string         // Quack 认证 token；为空时使用默认 token（内嵌服务免手动配置）
+	Port         int            // Quack 监听端口，默认 9495；被占用时自动递增
+	PortMax      int            // 自动递增的端口上限，默认 9595
+	ReadyTimeout time.Duration  // 启动后等待就绪的超时
+	RetryDelay   time.Duration  // 进程退出后重启前的等待
+	HealthPeriod time.Duration  // 就绪后健康检查周期
+	Engine       *Engine        // 已解析的引擎；为空时调用 ResolveEngine
+	OnPort       func(port int) // 实际监听端口确定后回调（启动成功时调用一次）
 }
 
 // Run 启动 Quack 服务并持续守护，直到 ctx 被取消。
 // token 为空时使用默认 token，保证内嵌服务开箱即用（后续版本将引入 token 管理与 RBAC）。
+// 端口被占用时从 Port 开始递增直到找到可用端口，实际端口通过 OnPort 回调通知。
 func Run(ctx context.Context, cfg Config) error {
 	token := strings.TrimSpace(cfg.Token)
 	if token == "" {
@@ -48,9 +52,13 @@ func Run(ctx context.Context, cfg Config) error {
 		eng = resolved
 	}
 
-	port := cfg.Port
-	if port <= 0 {
-		port = defaultPort
+	startPort := cfg.Port
+	if startPort <= 0 {
+		startPort = defaultPort
+	}
+	portMax := cfg.PortMax
+	if portMax <= 0 {
+		portMax = startPort + 100
 	}
 	readyTimeout := cfg.ReadyTimeout
 	if readyTimeout <= 0 {
@@ -63,6 +71,12 @@ func Run(ctx context.Context, cfg Config) error {
 	healthPeriod := cfg.HealthPeriod
 	if healthPeriod <= 0 {
 		healthPeriod = defaultHealthPeriod
+	}
+
+	// 找一个可用端口：从 startPort 递增，跳过被占用的
+	port, err := findAvailablePort(startPort, portMax)
+	if err != nil {
+		return fmt.Errorf("端口 %d-%d 均被占用: %w", startPort, portMax, err)
 	}
 
 	log.Printf("lqs daemon: 引擎=%s 平台=%s 版本=%s 端口=%d", eng.CLI, eng.Platform, eng.DuckDBVersion, port)
@@ -101,6 +115,9 @@ func Run(ctx context.Context, cfg Config) error {
 
 		log.Printf("lqs daemon: Quack 服务就绪 :%d", port)
 		restartCount = 0
+		if cfg.OnPort != nil {
+			cfg.OnPort(port)
+		}
 
 		// 等待进程退出（异常退出会走到这里）
 		exitErr := cmd.Wait()
@@ -209,4 +226,17 @@ func waitReady(ctx context.Context, port int, token string, timeout time.Duratio
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
+}
+
+// findAvailablePort 从 start 开始递增，返回第一个未被占用的端口（不超过 max）。
+// 判定方式：尝试在 127.0.0.1 上监听该端口，能监听到即视为可用。
+func findAvailablePort(start, max int) (int, error) {
+	for p := start; p <= max; p++ {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
+		if err == nil {
+			_ = ln.Close()
+			return p, nil
+		}
+	}
+	return 0, fmt.Errorf("无可用端口")
 }

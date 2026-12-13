@@ -14,6 +14,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -127,12 +128,13 @@ func Discover(ctx context.Context, opts Options) ([]DiscoveredServer, error) {
 	}
 	results = append(results, running...)
 
-	// 2. 路径扫描
+	// 2. 路径扫描（失败不阻断端口扫描结果，避免单个目录异常导致整个 discover 500）
 	potential, err := scanPaths(ctx, opts.ScanPaths, opts.ScanDepth)
 	if err != nil {
-		return nil, fmt.Errorf("路径扫描失败: %w", err)
+		log.Printf("discovery: 路径扫描失败（已跳过，不影响端口扫描结果）: %v", err)
+	} else {
+		results = append(results, potential...)
 	}
-	results = append(results, potential...)
 
 	now := time.Now()
 	for i := range results {

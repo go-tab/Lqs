@@ -58,10 +58,13 @@ type historyListResponse struct {
 
 // webApp 把配置、查询服务与本地历史绑在一起，避免 Web 直接依赖某个引擎客户端。
 type webApp struct {
-	config     *ConfigStore
-	query      *service.QueryService
-	history    *HistoryStore
-	historyErr error
+	config          *ConfigStore
+	query           *service.QueryService
+	history         *HistoryStore
+	historyErr      error
+	embeddedPort    *int   // 内置 DuckDB 服务的实际端口（指针，daemon 就绪后实时更新）
+	embeddedToken   string // 内置 DuckDB 服务的 token
+	embeddedCLIPath string // 内置 DuckDB 引擎的 CLI 绝对路径，用于去重已被内置服务占用的 potential
 }
 
 func newWebApp() *webApp {
@@ -82,6 +85,18 @@ func newWebApp() *webApp {
 // 调用方负责只把该 handler 挂在回环地址上（默认 127.0.0.1:9080）。
 func Handler() http.Handler {
 	return newWebApp().router()
+}
+
+// HandlerWithEmbedded 返回带内置 DuckDB 服务信息的 handler。
+// embeddedPort 是指针，daemon 就绪后会通过该指针更新实际端口，discover 实时读取。
+// embeddedCLIPath 是内置引擎的 CLI 绝对路径，用于让 discover 跳过已被内置服务
+// 占用的 potential 引擎（避免同一台引擎同时显示为「运行中」和「可启动」）。
+func HandlerWithEmbedded(embeddedPort *int, token, embeddedCLIPath string) http.Handler {
+	app := newWebApp()
+	app.embeddedPort = embeddedPort
+	app.embeddedToken = token
+	app.embeddedCLIPath = embeddedCLIPath
+	return app.router()
 }
 
 // HandlerWithStore 便于测试注入临时配置存储与自定义查询服务（引擎适配器）。
@@ -262,8 +277,8 @@ func (a *webApp) queryHandler(w http.ResponseWriter, r *http.Request) {
 //   - timeout_ms: 单端口探测超时，默认 500
 //   - token: 可选，用此 token 探测运行中服务器的版本
 //
-// 内嵌服务端口 9495 的 token 自动填入（env LQS_QUACK_TOKEN 或默认值），
-// 外部发现的服务器 token 为空，需调用方自行提供。
+// 内置服务（lqs serve 自动启动的 daemon）的端口与 token 自动填入 KnownTokens，
+// discover 结果中会直接返回该服务的连接信息，无需用户手动配置。
 func (a *webApp) discoverHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -273,6 +288,18 @@ func (a *webApp) discoverHandler(w http.ResponseWriter, r *http.Request) {
 
 	opts := discovery.DefaultOptions()
 
+	// 读取内置服务的实际端口（daemon 就绪后通过指针实时更新）
+	actualPort := 0
+	if a.embeddedPort != nil {
+		actualPort = *a.embeddedPort
+	}
+
+	// 默认扫描端口：内置服务端口（若已知）优先，其次 9495、9494
+	defaultPorts := []int{9495, 9494}
+	if actualPort > 0 {
+		defaultPorts = append([]int{actualPort}, defaultPorts...)
+	}
+
 	if raw := r.URL.Query().Get("ports"); raw != "" {
 		opts.Ports = nil
 		for _, p := range strings.Split(raw, ",") {
@@ -280,6 +307,8 @@ func (a *webApp) discoverHandler(w http.ResponseWriter, r *http.Request) {
 				opts.Ports = append(opts.Ports, v)
 			}
 		}
+	} else {
+		opts.Ports = defaultPorts
 	}
 	if raw := r.URL.Query().Get("port_range"); raw != "" {
 		parts := strings.SplitN(raw, "-", 2)
@@ -314,18 +343,38 @@ func (a *webApp) discoverHandler(w http.ResponseWriter, r *http.Request) {
 		opts.Token = raw
 	}
 
-	// 内嵌服务端口 9495 的 token：与 daemon 一致（env LQS_QUACK_TOKEN 或默认值）
-	embeddedToken := strings.TrimSpace(os.Getenv("LQS_QUACK_TOKEN"))
-	if embeddedToken == "" {
-		embeddedToken = "lqs-quack-token"
+	// 内置服务的 token：优先用 lqs serve 传入的，其次 env LQS_QUACK_TOKEN，最后默认值
+	knownTokens := make(map[int]string)
+	if actualPort > 0 && a.embeddedToken != "" {
+		knownTokens[actualPort] = a.embeddedToken
+	} else {
+		embeddedToken := strings.TrimSpace(os.Getenv("LQS_QUACK_TOKEN"))
+		if embeddedToken == "" {
+			embeddedToken = "lqs-quack-token"
+		}
+		knownTokens[9495] = embeddedToken
 	}
-	opts.KnownTokens = map[int]string{9495: embeddedToken}
+	opts.KnownTokens = knownTokens
 
 	results, err := discovery.Discover(r.Context(), opts)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "发现失败: "+err.Error())
 		return
 	}
+
+	// 去重：内置服务已运行时，跳过与内置引擎 CLI 路径相同的 potential，
+	// 避免同一台引擎同时显示为「运行中」和「可启动」。
+	if actualPort > 0 && a.embeddedCLIPath != "" {
+		filtered := results[:0]
+		for _, s := range results {
+			if s.Type == discovery.ServerPotential && s.CLIPath == a.embeddedCLIPath {
+				continue
+			}
+			filtered = append(filtered, s)
+		}
+		results = filtered
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"servers": results,

@@ -76,6 +76,7 @@ func usage() {
 func runServe(args []string) {
 	flags := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := flags.String("addr", "127.0.0.1:9080", "Web 控制台监听地址（仅本机）")
+	noDaemon := flags.Bool("no-daemon", false, "不自动启动内置 DuckDB daemon")
 	_ = flags.Parse(args)
 
 	host, _, err := net.SplitHostPort(*addr)
@@ -86,8 +87,73 @@ func runServe(args []string) {
 		log.Fatalf("Web 控制台只允许监听本机回环地址，收到 %q", host)
 	}
 
-	server := web.NewServer(*addr)
+	// 主上下文：收到 SIGINT/SIGTERM 时同时停止 daemon 和 web server
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		log.Printf("lqs serve: 收到退出信号，正在关闭...")
+		cancel()
+	}()
+
+	// 自动启动内置 DuckDB daemon（除非显式禁用）。
+	// 端口从 9495 开始，被占用时自动递增；实际端口通过 OnPort 回调写入 *embeddedPort。
+	embeddedPort := new(int) // 指针，daemon 就绪后实时更新
+	embeddedToken := strings.TrimSpace(os.Getenv("LQS_QUACK_TOKEN"))
+	if embeddedToken == "" {
+		embeddedToken = "lqs-quack-token"
+	}
+	// 预先解析引擎，拿到 CLI 路径传给 web handler，用于 discover 结果去重。
+	// 解析失败不影响启动（daemon 内部会再解析一次），只是去重失效。
+	var embeddedCLIPath string
+	if eng, err := daemon.ResolveEngine(); err == nil {
+		embeddedCLIPath = eng.CLI
+	} else {
+		log.Printf("lqs serve: 引擎预解析失败（daemon 启动时会再尝试）: %v", err)
+	}
+
+	if !*noDaemon {
+		go func() {
+			err := daemon.Run(ctx, daemon.Config{
+				Token: embeddedToken,
+				Port:  9495,
+				OnPort: func(port int) {
+					*embeddedPort = port
+					log.Printf("lqs serve: 内置 DuckDB 已就绪，端口 %d，token 自动管理", port)
+				},
+			})
+			if err != nil {
+				log.Printf("lqs serve: 内置 daemon 启动失败（不影响 Web 控制台）: %v", err)
+			}
+		}()
+	}
+
+	// 构造带内置服务信息的 handler；embeddedPort 指针让 discover 实时读取实际端口
+	var handler http.Handler
+	if !*noDaemon {
+		handler = web.HandlerWithEmbedded(embeddedPort, embeddedToken, embeddedCLIPath)
+	} else {
+		handler = web.Handler()
+	}
+
+	server := &http.Server{
+		Addr:    *addr,
+		Handler: handler,
+	}
+
 	fmt.Fprintf(os.Stderr, "Lqs Web 控制台：http://%s\n", *addr)
+	if !*noDaemon {
+		fmt.Fprintf(os.Stderr, "内置 DuckDB：自动启动中（端口 9495 起，被占用时递增）\n")
+	}
+
+	// 优雅关闭：ctx 取消时关闭 server
+	go func() {
+		<-ctx.Done()
+		_ = server.Close()
+	}()
+
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("Web 服务停止: %v", err)
 	}

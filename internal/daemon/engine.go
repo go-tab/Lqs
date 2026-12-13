@@ -51,6 +51,13 @@ func ResolveEngine() (*Engine, error) {
 }
 
 // findLQSEnv 按优先级返回 lqs.env 的路径；找不到时返回空串。
+//
+// 查找顺序：
+//  1. 环境变量 LQS_ENV_FILE 显式指定的路径；
+//  2. 可执行文件同目录下的 lqs.env（生产部署形态）；
+//  3. 当前工作目录下的 lqs.env；
+//  4. 当前工作目录的 dist/lqs.env（开发态：make serve / make air / go run 时
+//     平台包产物落在 dist/，此条让内置 daemon 开箱即用）。
 func findLQSEnv() string {
 	if p := strings.TrimSpace(os.Getenv("LQS_ENV_FILE")); p != "" {
 		return p
@@ -61,9 +68,11 @@ func findLQSEnv() string {
 			return candidate
 		}
 	}
-	if _, err := os.Stat("lqs.env"); err == nil {
-		abs, _ := filepath.Abs("lqs.env")
-		return abs
+	for _, rel := range []string{"lqs.env", filepath.Join("dist", "lqs.env")} {
+		if _, err := os.Stat(rel); err == nil {
+			abs, _ := filepath.Abs(rel)
+			return abs
+		}
 	}
 	return ""
 }
