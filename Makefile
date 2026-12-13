@@ -35,7 +35,7 @@ endif
 # musl 平台的加载器由 fetch-cli 自动下载，不需要任何参数。
 # 全仓纯 Go：所有 Go 工具均以 CGO_ENABLED=0 运行，不链接 libduckdb。
 PLATFORM_BUNDLES := osx_arm64 linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl
-.PHONY: all test check tidy clean dev air serve build install web-build web-dev serve-cli fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle package $(foreach p,$(PLATFORM_BUNDLES),package\:$(p))
+.PHONY: all test check tidy clean dev air serve build install web-build serve-cli fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle package $(foreach p,$(PLATFORM_BUNDLES),package\:$(p))
 
 package: cli-bundle
 
@@ -49,18 +49,14 @@ all: check
 
 # ===== 开发与运行 =====
 
-# make dev：开发模式——同时启动 Go 后端（9080）与 Vite dev server（5173，/api 代理到后端）。
-# 前端改代码热更新，后端改代码需手动重启。Ctrl+C 同时停止两个进程。
+# make dev：前端开发模式——启动 Vite dev server（5173，/api 代理到 127.0.0.1:9080）。
+# 配合 make air 使用：一个终端 make air（Go 后端热重载），另一个终端 make dev（前端热更新）。
 ADDR ?= 127.0.0.1:9080
 dev:
-	@echo "启动开发模式：Go 后端 $(ADDR) + Vite 5173"
-	@trap 'kill 0' INT TERM; \
-	CGO_ENABLED=0 go run ./cmd/lqs serve -addr $(ADDR) & \
-	cd web && npm run dev & \
-	wait
+	cd web && npm run dev
 
 # make air：Go 后端热重载模式（需先安装 air）。
-# 改 .go 文件自动重新构建并重启 lqs serve。前端改代码请另开终端 make web-dev。
+# 改 .go 文件自动重新构建并重启 lqs serve。前端改代码请另开终端 make dev。
 # 安装 air：go install github.com/air-verse/air@latest
 air:
 	@command -v air >/dev/null 2>&1 || (echo '未安装 air，请先运行：go install github.com/air-verse/air@latest'; exit 1)
@@ -85,9 +81,6 @@ install:
 # 前端：独立 Vite + React 项目，构建产物内嵌进 Go 二进制
 web-build:
 	cd web && npm install && npm run build
-
-web-dev:
-	cd web && npm run dev
 
 # 下载扩展到本地 ./extensions（纯 Go 下载器，版本显式传入）。
 fetch-extensions:
