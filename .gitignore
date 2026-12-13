@@ -15,3 +15,7 @@ web/node_modules/
 web/dist/
 internal/web/static/dist/
 web/tsconfig.tsbuildinfo
+
+# air 热重载
+tmp/
+.air*.pid

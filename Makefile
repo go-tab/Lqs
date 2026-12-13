@@ -35,7 +35,7 @@ endif
 # musl 平台的加载器由 fetch-cli 自动下载，不需要任何参数。
 # 全仓纯 Go：所有 Go 工具均以 CGO_ENABLED=0 运行，不链接 libduckdb。
 PLATFORM_BUNDLES := osx_arm64 linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl
-.PHONY: all test check tidy clean dev serve build install web-build web-dev serve-cli fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle package $(foreach p,$(PLATFORM_BUNDLES),package\:$(p))
+.PHONY: all test check tidy clean dev air serve build install web-build web-dev serve-cli fetch-extensions extensions extension-bundle fetch-cli fetch-cli-extensions cli-bundle package $(foreach p,$(PLATFORM_BUNDLES),package\:$(p))
 
 package: cli-bundle
 
@@ -58,6 +58,13 @@ dev:
 	CGO_ENABLED=0 go run ./cmd/lqs serve -addr $(ADDR) & \
 	cd web && npm run dev & \
 	wait
+
+# make air：Go 后端热重载模式（需先安装 air）。
+# 改 .go 文件自动重新构建并重启 lqs serve。前端改代码请另开终端 make web-dev。
+# 安装 air：go install github.com/air-verse/air@latest
+air:
+	@command -v air >/dev/null 2>&1 || (echo '未安装 air，请先运行：go install github.com/air-verse/air@latest'; exit 1)
+	air
 
 # make serve：单二进制模式——先构建前端并内嵌，再启动 lqs serve。
 # 适合不需要改前端时的调试与部署预览。

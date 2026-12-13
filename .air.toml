@@ -1,0 +1,32 @@
+# Air 配置：Go 后端热重载。
+# 前端改动请另开终端运行 `make web-dev`（Vite 5173，/api 代理到 9080）。
+# 若需在 9080 看到最新前端，先 `make web-build` 再保存任意 .go 文件触发重启。
+
+root = "."
+tmp_dir = "tmp"
+
+[build]
+  # 用 embed_frontend 标签构建，前端已预构建产物会被内嵌
+  cmd = "CGO_ENABLED=0 go build -tags embed_frontend -o ./tmp/lqs ./cmd/lqs"
+  bin = "tmp/lqs"
+  full_bin = "tmp/lqs serve -addr 127.0.0.1:9080"
+  include_ext = ["go"]
+  exclude_dir = ["web", "tmp", "dist", "internal/web/static", "node_modules", ".git"]
+  exclude_regex = ["_test\\.go$"]
+  delay = 1000
+  stop_on_error = true
+
+[log]
+  time = true
+  main_only = false
+
+[color]
+  main = "magenta"
+  watcher = "cyan"
+  build = "yellow"
+  runner = "green"
+
+[misc]
+  clean_on_exit = true
+  send_interrupt = true
+  kill_delay = "500ms"
