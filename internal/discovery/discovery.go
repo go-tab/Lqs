@@ -49,6 +49,9 @@ type DiscoveredServer struct {
 	Port    int    `json:"port,omitempty"`
 	URI     string `json:"uri,omitempty"`
 	Version string `json:"version,omitempty"`
+	// Token 是该服务器的认证 token；仅当 Lqs 已知时填充（如内嵌服务）。
+	// 外部发现的服务器此字段为空，需调用方自行提供。
+	Token string `json:"token,omitempty"`
 
 	// 潜在服务器字段（来自 lqs.env）
 	CLIPath       string `json:"cli_path,omitempty"`
@@ -65,7 +68,7 @@ type DiscoveredServer struct {
 
 // Options 控制发现行为。
 type Options struct {
-	// Ports 是要扫描的端口列表，默认 [9494]。
+	// Ports 是要扫描的端口列表，默认 [9495, 9494]（内嵌服务端口优先）。
 	Ports []int
 	// PortRange 是端口范围 [start, end]，与 Ports 合并；为空表示不扫范围。
 	PortRange [2]int
@@ -77,16 +80,19 @@ type Options struct {
 	Timeout time.Duration
 	// Token 是可选的探测 token；非空时对运行中服务器做 SELECT 1 验证并尝试取版本。
 	Token string
+	// KnownTokens 是已知端口对应的 token（如内嵌服务 9495）。
+	// 发现这些端口的服务器时，自动填充 Token 字段并用其探测版本。
+	KnownTokens map[int]string
 }
 
-// DefaultOptions 返回默认发现配置：只扫 9494，扫当前目录与可执行目录，深度 3。
+// DefaultOptions 返回默认发现配置：扫 9495（内嵌）和 9494，扫当前目录与可执行目录，深度 3。
 func DefaultOptions() Options {
 	paths := []string{"."}
 	if exe, err := os.Executable(); err == nil {
 		paths = append(paths, filepath.Dir(exe))
 	}
 	return Options{
-		Ports:     []int{9494},
+		Ports:     []int{9495, 9494},
 		ScanPaths: paths,
 		ScanDepth: 3,
 		Timeout:   500 * time.Millisecond,
@@ -102,7 +108,7 @@ func Discover(ctx context.Context, opts Options) ([]DiscoveredServer, error) {
 		opts.ScanDepth = 3
 	}
 	if len(opts.Ports) == 0 && opts.PortRange == [2]int{} {
-		opts.Ports = []int{9494}
+		opts.Ports = []int{9495, 9494}
 	}
 	if len(opts.ScanPaths) == 0 {
 		opts.ScanPaths = []string{"."}
@@ -115,7 +121,7 @@ func Discover(ctx context.Context, opts Options) ([]DiscoveredServer, error) {
 
 	// 1. 端口扫描
 	ports := expandPorts(opts.Ports, opts.PortRange)
-	running, err := scanPorts(ctx, ports, opts.Timeout, opts.Token)
+	running, err := scanPorts(ctx, ports, opts.Timeout, opts.Token, opts.KnownTokens)
 	if err != nil {
 		return nil, fmt.Errorf("端口扫描失败: %w", err)
 	}
@@ -137,6 +143,7 @@ func Discover(ctx context.Context, opts Options) ([]DiscoveredServer, error) {
 }
 
 // expandPorts 把显式端口列表与端口范围合并成去重后的有序列表。
+// 9495（内嵌服务端口）始终排在最前。
 func expandPorts(ports []int, rng [2]int) []int {
 	seen := make(map[int]struct{})
 	var out []int
@@ -150,9 +157,9 @@ func expandPorts(ports []int, rng [2]int) []int {
 		seen[p] = struct{}{}
 		out = append(out, p)
 	}
-	// 9494 始终排在最前
-	if contains(ports, 9494) || (rng[0] <= 9494 && 9494 <= rng[1]) {
-		add(9494)
+	// 9495（内嵌服务）始终排在最前
+	if contains(ports, 9495) || (rng[0] <= 9495 && 9495 <= rng[1]) {
+		add(9495)
 	}
 	for _, p := range ports {
 		add(p)
@@ -175,7 +182,8 @@ func contains(xs []int, x int) bool {
 }
 
 // scanPorts 探测每个端口：TCP 连通后发 GET /，靠特征串识别 Quack。
-func scanPorts(ctx context.Context, ports []int, timeout time.Duration, token string) ([]DiscoveredServer, error) {
+// knownTokens 中已知的端口会自动填充 Token 字段，并用该 token 探测版本。
+func scanPorts(ctx context.Context, ports []int, timeout time.Duration, token string, knownTokens map[int]string) ([]DiscoveredServer, error) {
 	// 不走系统代理：发现只针对本机回环地址，代理会干扰连接判断。
 	transport := &http.Transport{
 		Proxy: nil,
@@ -232,9 +240,16 @@ func scanPorts(ctx context.Context, ports []int, timeout time.Duration, token st
 			TokenRequired: true,
 		}
 
+		// 优先用 knownTokens 中的 token（内嵌服务），其次用传入的 token
+		probeToken := token
+		if kt, ok := knownTokens[port]; ok && kt != "" {
+			server.Token = kt
+			probeToken = kt
+		}
+
 		// 有 token 时做 SELECT version() 验证并取版本
-		if token != "" {
-			if ver, err := probeQuackVersion(ctx, addr, token); err == nil {
+		if probeToken != "" {
+			if ver, err := probeQuackVersion(ctx, addr, probeToken); err == nil {
 				server.Version = ver
 			}
 		}

@@ -86,20 +86,25 @@ func TestEngineFromBundleMissingCLI(t *testing.T) {
 	}
 }
 
-func TestRunFailClosedWithoutToken(t *testing.T) {
+func TestRunEmptyTokenUsesDefault(t *testing.T) {
+	// token 为空时不再 fail-closed，而是使用默认 token 继续启动。
+	// 测试环境没有可用引擎，应返回引擎解析错误而非 token 错误。
 	err := Run(context.Background(), Config{Token: ""})
 	if err == nil {
-		t.Fatal("expected error when token is empty")
+		t.Fatal("expected error when no engine available")
 	}
-	if !strings.Contains(err.Error(), "fail-closed") {
-		t.Errorf("error should mention fail-closed, got: %v", err)
+	if strings.Contains(err.Error(), "fail-closed") {
+		t.Errorf("should not fail-closed on empty token, got: %v", err)
 	}
 }
 
-func TestRunFailClosedWithWhitespaceToken(t *testing.T) {
+func TestRunWhitespaceTokenUsesDefault(t *testing.T) {
 	err := Run(context.Background(), Config{Token: "   "})
 	if err == nil {
-		t.Fatal("expected error when token is whitespace")
+		t.Fatal("expected error when no engine available")
+	}
+	if strings.Contains(err.Error(), "fail-closed") {
+		t.Errorf("should not fail-closed on whitespace token, got: %v", err)
 	}
 }
 

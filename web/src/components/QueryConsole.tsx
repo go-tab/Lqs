@@ -11,12 +11,17 @@ export default function QueryConsole() {
   const [error, setError] = useState('')
   const [result, setResult] = useState<WorkerQueryResult | null>(null)
 
-  // 从 Discovery 页跳转过来时，自动填入 URI
+  // 从 Discovery 页跳转过来时，自动填入 URI 和 token
   useEffect(() => {
-    const pending = (window as any).__pendingURI
-    if (pending) {
-      setURI(pending)
+    const pendingURI = (window as any).__pendingURI
+    const pendingToken = (window as any).__pendingToken
+    if (pendingURI) {
+      setURI(pendingURI)
       delete (window as any).__pendingURI
+    }
+    if (pendingToken) {
+      setToken(pendingToken)
+      delete (window as any).__pendingToken
     }
   }, [])
 
@@ -49,11 +54,11 @@ export default function QueryConsole() {
         <div className="card-title">连接信息</div>
         <div className="form-row">
           <label>Quack URI</label>
-          <input value={uri} onChange={(e) => setURI(e.target.value)} placeholder="quack://127.0.0.1:9494" />
+          <input value={uri} onChange={(e) => setURI(e.target.value)} placeholder="quack://127.0.0.1:9495" />
         </div>
         <div className="form-row">
           <label>Token</label>
-          <input value={token} onChange={(e) => setToken(e.target.value)} placeholder="留空则使用已保存的 token" type="password" />
+          <input value={token} onChange={(e) => setToken(e.target.value)} placeholder="留空则使用已保存的 token；内嵌服务由 Lqs 自动提供" type="password" />
         </div>
       </div>
 

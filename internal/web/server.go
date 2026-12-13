@@ -255,12 +255,15 @@ func (a *webApp) queryHandler(w http.ResponseWriter, r *http.Request) {
 
 // discoverHandler 执行自动发现：扫描端口与路径，返回 DiscoveredServer 列表。
 // 查询参数：
-//   - ports: 逗号分隔的端口列表，如 "9494,9500"
+//   - ports: 逗号分隔的端口列表，如 "9495,9494"
 //   - port_range: 端口范围，如 "9490-9500"
 //   - scan_paths: 逗号分隔的扫描目录
 //   - scan_depth: 路径扫描深度，默认 3
 //   - timeout_ms: 单端口探测超时，默认 500
 //   - token: 可选，用此 token 探测运行中服务器的版本
+//
+// 内嵌服务端口 9495 的 token 自动填入（env LQS_QUACK_TOKEN 或默认值），
+// 外部发现的服务器 token 为空，需调用方自行提供。
 func (a *webApp) discoverHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", "GET")
@@ -310,6 +313,13 @@ func (a *webApp) discoverHandler(w http.ResponseWriter, r *http.Request) {
 	if raw := r.URL.Query().Get("token"); raw != "" {
 		opts.Token = raw
 	}
+
+	// 内嵌服务端口 9495 的 token：与 daemon 一致（env LQS_QUACK_TOKEN 或默认值）
+	embeddedToken := strings.TrimSpace(os.Getenv("LQS_QUACK_TOKEN"))
+	if embeddedToken == "" {
+		embeddedToken = "lqs-quack-token"
+	}
+	opts.KnownTokens = map[int]string{9495: embeddedToken}
 
 	results, err := discovery.Discover(r.Context(), opts)
 	if err != nil {

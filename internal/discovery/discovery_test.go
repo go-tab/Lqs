@@ -9,38 +9,38 @@ import (
 )
 
 func TestExpandPorts(t *testing.T) {
-	// 9494 始终排最前
-	ports := expandPorts([]int{9500, 9494, 9499}, [2]int{})
+	// 9495（内嵌服务端口）始终排最前
+	ports := expandPorts([]int{9500, 9495, 9499}, [2]int{})
 	if len(ports) != 3 {
 		t.Fatalf("expected 3 ports, got %d: %v", len(ports), ports)
 	}
-	if ports[0] != 9494 {
-		t.Errorf("expected 9494 first, got %d", ports[0])
+	if ports[0] != 9495 {
+		t.Errorf("expected 9495 first, got %d", ports[0])
 	}
 }
 
 func TestExpandPortsRange(t *testing.T) {
 	ports := expandPorts(nil, [2]int{9490, 9496})
-	// 9494 排最前，其余按范围顺序
-	if ports[0] != 9494 {
-		t.Errorf("expected 9494 first, got %d", ports[0])
+	// 9495 排最前，其余按范围顺序
+	if ports[0] != 9495 {
+		t.Errorf("expected 9495 first, got %d", ports[0])
 	}
-	// 应有 7 个端口：9494, 9490, 9491, 9492, 9493, 9495, 9496
+	// 应有 7 个端口：9495, 9490, 9491, 9492, 9493, 9494, 9496
 	if len(ports) != 7 {
 		t.Errorf("expected 7 ports, got %d: %v", len(ports), ports)
 	}
 }
 
 func TestExpandPortsDedup(t *testing.T) {
-	ports := expandPorts([]int{9494, 9494, 9500}, [2]int{9494, 9500})
+	ports := expandPorts([]int{9495, 9495, 9500}, [2]int{9495, 9500})
 	count := 0
 	for _, p := range ports {
-		if p == 9494 {
+		if p == 9495 {
 			count++
 		}
 	}
 	if count != 1 {
-		t.Errorf("expected 9494 to appear once, got %d times: %v", count, ports)
+		t.Errorf("expected 9495 to appear once, got %d times: %v", count, ports)
 	}
 }
 

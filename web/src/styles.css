@@ -297,6 +297,16 @@ body {
   color: #9a6700;
 }
 
+.badge-token {
+  background: #d1e0ff;
+  color: #1a56db;
+}
+
+.badge-token-missing {
+  background: #ffe5d6;
+  color: #c2410c;
+}
+
 .status-dot {
   display: inline-block;
   width: 8px;

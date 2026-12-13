@@ -11,6 +11,7 @@ export interface DiscoveredServer {
   port?: number
   uri?: string
   version?: string
+  token?: string  // Lqs 已知时填充（如内嵌服务），外部发现的为空
   // potential
   cli_path?: string
   env_path?: string

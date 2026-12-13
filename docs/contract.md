@@ -110,17 +110,17 @@ Web 控制台是同一 module 里的可安装应用：浏览器表单配置 Quac
 2. `PATH` 中可执行的 `duckdb`；
 3. 随包内置的 `bin/duckdb/v<version>/<platform>/duckdb`。
 
-musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <duckdb> -cmd "..."` 启动，其中 `-cmd` 包含 `CALL quack_serve('quack:127.0.0.1:9494', token => '<token>', allow_other_hostname => true)`；不带加载器则要求目标机已装 musl libc，否则启动失败并如实报错。
+musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <duckdb> -cmd "..."` 启动，其中 `-cmd` 包含 `CALL quack_serve('quack:127.0.0.1:9495', token => '<token>', allow_other_hostname => true)`；不带加载器则要求目标机已装 musl libc，否则启动失败并如实报错。
 
 `LQS_LIB_DIR` 非空且目录存在时，守护须把该目录加入 musl 加载器的库搜索路径；`LQS_ODBC_CONF` 非空且文件存在时写入 `ODBCINSTINI`。两者只作用于分析引擎进程，不得影响宿主主进程。
 
 ### 7.3 启用与认证
 
 - 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。
-- 服务**只监听回环地址** `127.0.0.1`，端口固定 `9494`；守护通过 `quack_serve('quack:127.0.0.1:9494', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。
-- token 由 `LQS_QUACK_TOKEN` 注入，**为空或全空白时 fail-closed，不启动服务**；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。
+- 服务**只监听回环地址** `127.0.0.1`，端口固定 `9495`；守护通过 `quack_serve('quack:127.0.0.1:9495', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。
+- token 优先取 `LQS_QUACK_TOKEN`，为空时使用内置默认 token（开箱即用，保证 go-table1 等宿主可免手动配置连接）；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。token 管理与多 token/RBAC 属未来能力（见第 9 节）。
 - 扩展目录固定指向包内 `extensions/duckdb`，运行时不联网安装；运行时库目录指向 `lqs.env` 声明的 `LQS_LIB_DIR`，ODBC 注册指向 `LQS_ODBC_CONF`。
-- 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:9494` 访问；URI 只允许本机。
+- 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:9495` 访问；URI 只允许本机。
 
 ### 7.4 变更顺序
 
@@ -153,20 +153,23 @@ Lqs 提供本机 DuckDB Quack 服务器的自动发现能力，供宿主在「�
 | `running` | 端口扫描 | 对本机回环地址的候选端口发 `GET /`，靠响应体含 `"DuckDB Quack RPC endpoint"` 特征串判定为 Quack 服务；**无需 token** 即可识别是否在运行 |
 | `potential` | 路径扫描 | 在指定目录下（默认当前目录与可执行文件所在目录）搜索 `lqs.env`，按第 7 节契约解析出可由 `lqs daemon` 启动的潜在引擎 |
 
-端口扫描的候选端口：`9494` 始终排最前；可追加 `Ports` 列表或 `PortRange` 范围。HTTP 客户端**不走环境代理**（`Proxy: nil`），避免 `http_proxy` 干扰本机回环判断。
+端口扫描的候选端口：`9495`（内嵌服务端口）始终排最前，其次 `9494`；可追加 `Ports` 列表或 `PortRange` 范围。HTTP 客户端**不走环境代理**（`Proxy: nil`），避免 `http_proxy` 干扰本机回环判断。
+
+内嵌服务（`9495`）的 token 由 Lqs 管理（`LQS_QUACK_TOKEN` 或默认值），发现结果中会自动填入 `token` 字段，宿主可直接使用；外部发现的服务器 `token` 为空，需调用方自行提供。
 
 ### 8.2 DiscoveredServer 实体
 
 ```json
 {
-  "id": "running-127.0.0.1-9494",
+  "id": "running-127.0.0.1-9495",
   "type": "running",
-  "name": "Quack @ 127.0.0.1:9494",
+  "name": "Quack @ 127.0.0.1:9495",
   "reachable": true,
   "address": "127.0.0.1",
-  "port": 9494,
-  "uri": "quack://127.0.0.1:9494",
+  "port": 9495,
+  "uri": "quack://127.0.0.1:9495",
   "version": "v2.0.1",
+  "token": "lqs-quack-token",
   "token_required": true,
   "discovered_at": "2026-12-13T13:30:32+08:00"
 }
@@ -178,14 +181,15 @@ Lqs 提供本机 DuckDB Quack 服务器的自动发现能力，供宿主在「�
 | `type` | string | `running`（已在运行）或 `potential`（可由 daemon 启动） |
 | `name` | string | 展示名 |
 | `reachable` | bool | 是否可达（running 为 true，potential 为 false） |
-| `address` / `port` / `uri` | string/int/string | 仅 running：连接信息，`uri` 形如 `quack://127.0.0.1:9494` |
+| `address` / `port` / `uri` | string/int/string | 仅 running：连接信息，`uri` 形如 `quack://127.0.0.1:9495` |
 | `version` | string | 仅 running 且提供了有效 token 时填充：`SELECT version()` 结果 |
+| `token` | string | 仅 running：Lqs 已知时填充（如内嵌服务），外部发现的为空 |
 | `cli_path` / `env_path` / `ext_dir` / `platform` / `duckdb_version` | string | 仅 potential：从 `lqs.env` 解析的引擎信息 |
 | `token_required` | bool | 始终 true（Quack 服务需要 token） |
 | `error` | string | 探测失败时的错误信息，可选 |
 | `discovered_at` | string | 发现时间（RFC3339） |
 
-宿主拿到 `uri` 后，可直接填入 QuackClient 的连接配置；token 仍由用户另行提供或从已保存配置读取。
+宿主拿到 `uri` 与 `token`（若有）后，可直接填入 QuackClient 的连接配置；内嵌服务的 token 由 Lqs 自动提供，无需用户手动输入。
 
 ### 8.3 HTTP 端点
 
@@ -193,7 +197,7 @@ Lqs 提供本机 DuckDB Quack 服务器的自动发现能力，供宿主在「�
 
 | 参数 | 说明 |
 | --- | --- |
-| `ports` | 逗号分隔端口列表，如 `9494,9500` |
+| `ports` | 逗号分隔端口列表，如 `9495,9494` |
 | `port_range` | 端口范围，如 `9490-9500` |
 | `scan_paths` | 逗号分隔扫描目录 |
 | `scan_depth` | 路径扫描深度，默认 3 |
@@ -207,9 +211,31 @@ Lqs 提供本机 DuckDB Quack 服务器的自动发现能力，供宿主在「�
 `lqs discover [flags]` 输出 JSON 格式的发现列表，便于脚本化调试：
 
 ```bash
-lqs discover --ports 9494,9500 --scan-paths . --token my-token
+lqs discover --ports 9495,9494 --scan-paths . --token my-token
 ```
 
 ### 8.5 变更顺序
 
 发现来源、`DiscoveredServer` 字段、端点参数均属契约；新增字段只能向后兼容追加，删除或改义须升大版本。宿主不得依赖 `internal/discovery` 的内部实现。
+
+## 9. 未来展望（非契约，仅供路线图参考）
+
+以下能力**不属于当前契约**，仅记录方向，待设计成熟后以大版本升级引入。宿主不得依赖这些尚未落地的行为。
+
+### 9.1 Token 管理与 RBAC
+
+当前内嵌服务使用单一 token（`LQS_QUACK_TOKEN` 或内置默认值），所有客户端共享。未来将引入：
+
+- **多 token 管理**：一台 Quack 服务可颁发多个 token，每个 token 绑定不同权限（只读文件范围、最大行数、超时上限、可访问的数据源等）。
+- **RBAC 权限模型**：角色（Role）→ 权限（Permission）→ token 的三级模型，支持按数据源、按查询类型（只读/DDL/写入）细分。
+- **Token 生命周期**：创建、吊销、过期轮换、使用审计日志。
+- **Web 管理台集成**：在现有 Web 控制台中提供 token 管理界面，与 RBAC 模型联动。
+
+### 9.2 独立权限系统
+
+Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
+
+- **HTTP API**：被宿主（如 go-table1）通过发布版本消费。
+- **Web 管理台**：独立的前端项目（当前 `web/`），用于调试开发与权限管理。
+
+当前阶段（v0.2.x）的目标是**先跑通**：Web 能调试、go-table1 能通过发现列表免手动 token 连接。RBAC 等能力待核心链路稳定后再设计落地。

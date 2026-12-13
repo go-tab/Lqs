@@ -14,16 +14,17 @@ import (
 )
 
 const (
-	defaultPort         = 9494
+	defaultPort         = 9495
 	defaultReadyTimeout = 30 * time.Second
 	defaultRetryDelay   = 2 * time.Second
 	defaultHealthPeriod = 5 * time.Second
+	defaultToken        = "lqs-quack-token"
 )
 
 // Config 是守护进程的运行配置。
 type Config struct {
-	Token        string        // Quack 认证 token；为空时 fail-closed
-	Port         int           // Quack 监听端口，默认 9494
+	Token        string        // Quack 认证 token；为空时使用默认 token（内嵌服务免手动配置）
+	Port         int           // Quack 监听端口，默认 9495
 	ReadyTimeout time.Duration // 启动后等待就绪的超时
 	RetryDelay   time.Duration // 进程退出后重启前的等待
 	HealthPeriod time.Duration // 就绪后健康检查周期
@@ -31,11 +32,11 @@ type Config struct {
 }
 
 // Run 启动 Quack 服务并持续守护，直到 ctx 被取消。
-// token 为空时直接返回错误（fail-closed）。
+// token 为空时使用默认 token，保证内嵌服务开箱即用（后续版本将引入 token 管理与 RBAC）。
 func Run(ctx context.Context, cfg Config) error {
 	token := strings.TrimSpace(cfg.Token)
 	if token == "" {
-		return fmt.Errorf("LQS_QUACK_TOKEN 为空，不启动 Quack 服务（fail-closed）")
+		token = defaultToken
 	}
 
 	eng := cfg.Engine

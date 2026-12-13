@@ -3,10 +3,10 @@ import { discover } from '../api'
 import type { DiscoveredServer } from '../types'
 
 interface Props {
-  onSelectURI: (uri: string) => void
+  onSelect: (uri: string, token?: string) => void
 }
 
-export default function Discovery({ onSelectURI }: Props) {
+export default function Discovery({ onSelect }: Props) {
   const [servers, setServers] = useState<DiscoveredServer[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -19,7 +19,7 @@ export default function Discovery({ onSelectURI }: Props) {
     setError('')
     try {
       const res = await discover({
-        ports: '9494',
+        ports: '9495,9494',
         port_range: portRange || undefined,
         scan_paths: scanPaths || undefined,
         scan_depth: 3,
@@ -40,7 +40,7 @@ export default function Discovery({ onSelectURI }: Props) {
 
   const handleSelect = (s: DiscoveredServer) => {
     if (s.type === 'running' && s.uri) {
-      onSelectURI(s.uri)
+      onSelect(s.uri, s.token)
     }
   }
 
@@ -94,7 +94,11 @@ export default function Discovery({ onSelectURI }: Props) {
                       {' '}
                       {s.uri}
                       {s.version && ` · ${s.version}`}
-                      {s.token_required && ' · 需要 token'}
+                      {s.token ? (
+                        <span className="badge badge-token">token 已就绪</span>
+                      ) : (
+                        <span className="badge badge-token-missing">需手动填 token</span>
+                      )}
                     </>
                   ) : (
                     <>

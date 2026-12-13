@@ -65,7 +65,7 @@ export default function Config() {
 
       <div className="form-row">
         <label>Quack URI</label>
-        <input value={uri} onChange={(e) => setURI(e.target.value)} placeholder="quack://127.0.0.1:9494" />
+        <input value={uri} onChange={(e) => setURI(e.target.value)} placeholder="quack://127.0.0.1:9495" />
       </div>
 
       <div className="form-row">

@@ -69,9 +69,10 @@ export default function App() {
       <main className="main">
         {tab === 'discover' && (
           <Discovery
-            onSelectURI={(uri) => {
-              go('query')
+            onSelect={(uri, token) => {
               ;(window as any).__pendingURI = uri
+              if (token) (window as any).__pendingToken = token
+              go('query')
             }}
           />
         )}

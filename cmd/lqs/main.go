@@ -4,7 +4,7 @@
 //
 //	lqs serve                  启动内置 Web 控制台（默认，省略子命令时同此）
 //	lqs query -f query.sql     按已保存配置执行只读 SQL
-//	lqs daemon                 启动并守护 DuckDB Quack 服务（端口 9494）
+//	lqs daemon                 启动并守护 DuckDB Quack 服务（端口 9495）
 //	lqs version                打印版本
 //
 // 三种形态（库 / CLI / Web）共用 internal/service 查询服务。纯 Go、CGO_ENABLED=0。
@@ -68,7 +68,7 @@ func usage() {
   lqs serve [-addr 127.0.0.1:9080]   启动 Web 控制台（默认）
   lqs query -f query.sql             执行 SQL（配置取已保存值）
   lqs query -sql "SELECT 1"          执行内联 SQL
-  lqs daemon [-token TOKEN] [-p 9494] 启动并守护 DuckDB Quack 服务
+  lqs daemon [-token TOKEN] [-p 9495] 启动并守护 DuckDB Quack 服务
   lqs discover                       自动发现本机 DuckDB Quack 服务器
   lqs version                        打印版本`)
 }
@@ -154,17 +154,19 @@ func runVersion() {
 }
 
 // runDaemon 启动并守护 DuckDB Quack 服务。
-// token 优先取 -token 标志，其次取环境变量 LQS_QUACK_TOKEN；为空时 fail-closed。
+// token 优先取 -token 标志，其次取环境变量 LQS_QUACK_TOKEN；为空时使用默认 token（开箱即用）。
+// 后续版本将引入 token 管理与 RBAC。
 func runDaemon(args []string) {
 	flags := flag.NewFlagSet("daemon", flag.ExitOnError)
-	token := flags.String("token", "", "Quack 认证 token（默认取环境变量 LQS_QUACK_TOKEN）")
-	port := flags.Int("p", 0, "Quack 监听端口（默认 9494）")
+	token := flags.String("token", "", "Quack 认证 token（默认取环境变量 LQS_QUACK_TOKEN，再否则用内置默认）")
+	port := flags.Int("p", 0, "Quack 监听端口（默认 9495）")
 	_ = flags.Parse(args)
 
 	resolved := strings.TrimSpace(*token)
 	if resolved == "" {
 		resolved = strings.TrimSpace(os.Getenv("LQS_QUACK_TOKEN"))
 	}
+	// 为空时 daemon.Run 内部使用默认 token，无需在此 fail-closed
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -187,9 +189,10 @@ func runDaemon(args []string) {
 }
 
 // runDiscover 执行自动发现并以 JSON 输出发现的服务器列表。
+// 内嵌服务（9495）的 token 会自动填入，外部发现的服务器 token 为空。
 func runDiscover(args []string) {
 	flags := flag.NewFlagSet("discover", flag.ExitOnError)
-	ports := flags.String("ports", "", "逗号分隔的端口列表（默认 9494）")
+	ports := flags.String("ports", "", "逗号分隔的端口列表（默认 9495,9494）")
 	portRange := flags.String("port-range", "", "端口范围，如 9490-9500")
 	scanPaths := flags.String("scan-paths", "", "逗号分隔的扫描目录（默认当前目录与可执行目录）")
 	scanDepth := flags.Int("scan-depth", 3, "路径扫描深度")
@@ -228,6 +231,13 @@ func runDiscover(args []string) {
 	opts.ScanDepth = *scanDepth
 	opts.Timeout = time.Duration(*timeoutMS) * time.Millisecond
 	opts.Token = *token
+
+	// 内嵌服务端口 9495 的 token：与 daemon 一致（env LQS_QUACK_TOKEN 或默认值）
+	embeddedToken := strings.TrimSpace(os.Getenv("LQS_QUACK_TOKEN"))
+	if embeddedToken == "" {
+		embeddedToken = "lqs-quack-token"
+	}
+	opts.KnownTokens = map[int]string{9495: embeddedToken}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
