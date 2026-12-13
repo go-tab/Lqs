@@ -171,34 +171,25 @@ lqs discover --port-range 9490-9500 --scan-paths /opt/lqs,. --token my-secret-to
 
 ## Web 管理台
 
-`lqs serve` 启动的 Web 控制台由独立前端项目 `web/`（Vite + React + TypeScript）构建，构建产物内嵌进 Go 二进制。
+`lqs serve` 启动的 Web 控制台由独立前端项目 `web/`（Vite + React + TypeScript）构建，构建产物内嵌进 Go 二进制，一个文件即用。
 
-三个页面：
+三个页面（左侧菜单 + 右侧内容布局）：
 - **服务器发现**：调用 `GET /api/discover`，列表展示运行中/可启动的服务器，点击自动填入连接
 - **查询控制台**：手动或自动填入 URI + token，执行只读 SQL，表格展示结果
 - **连接配置**：持久化 URI、token、文件根目录、最大行数、超时
 
-### 开发态
+### 快速开始
 
 ```bash
-cd web
-npm install
-npm run dev        # Vite dev server (5173)，/api 代理到 127.0.0.1:9080
+make dev          # 开发模式：Go 后端(9080) + Vite HMR(5173)，前端改代码热更新
+make serve        # 单二进制模式：构建前端内嵌后启动 lqs serve
+make build        # 产出 dist/lqs 二进制（含内嵌前端）
 ```
 
-同时启动 Go 后端：
+### 手动构建前端
 
 ```bash
-lqs serve -addr 127.0.0.1:9080
-```
-
-### 生产构建
-
-```bash
-cd web
-npm run build      # 产物输出到 internal/web/static/dist/，由 go:embed 内嵌
-cd ..
-make check         # 构建 Go 二进制（含内嵌前端）
+cd web && npm install && npm run build   # 产物到 internal/web/static/dist/
 ```
 
 ## 开发
