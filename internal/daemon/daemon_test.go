@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -260,14 +261,36 @@ func useTempInstanceLock(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "lock")
 	orig := instanceLockPath
-	instanceLockPath = func() string { return dir }
+	instanceLockPath = func(_ string, _ int) string { return dir }
 	t.Cleanup(func() { instanceLockPath = orig })
 	return dir
 }
 
+// 真实锁路径按实例域派生：不同 CLI 路径或不同起始端口互不阻挡，同域可重复计算。
+func TestInstanceLockPathScopesDomains(t *testing.T) {
+	orig := instanceLockPath
+	defer func() { instanceLockPath = orig }()
+	path := func(cli string, port int) string { return orig(cli, port) }
+	base := path("/opt/prod/duckdb", 9495)
+	if base != path("/opt/prod/duckdb", 9495) {
+		t.Fatal("同一实例域的锁路径应稳定")
+	}
+	for _, other := range []struct {
+		cli  string
+		port int
+	}{
+		{"/opt/test/duckdb", 9495},
+		{"/opt/prod/duckdb", 9595},
+	} {
+		if got := path(other.cli, other.port); got == base {
+			t.Fatalf("实例域 (%s, %d) 不应共用锁 %s", other.cli, other.port, base)
+		}
+	}
+}
+
 func TestAcquireInstanceRejectsSecondDaemon(t *testing.T) {
 	useTempInstanceLock(t)
-	first, previous, err := acquireInstance()
+	first, previous, err := acquireInstance("/opt/prod/duckdb", 9495)
 	if err != nil {
 		t.Fatalf("acquireInstance failed: %v", err)
 	}
@@ -276,11 +299,11 @@ func TestAcquireInstanceRejectsSecondDaemon(t *testing.T) {
 	}
 	defer first.release()
 
-	if _, _, err := acquireInstance(); err == nil || !strings.Contains(err.Error(), "拒绝启动第二个引擎") {
+	if _, _, err := acquireInstance("/opt/prod/duckdb", 9495); err == nil || !strings.Contains(err.Error(), "拒绝启动第二个引擎") {
 		t.Fatalf("第二个守护应被拒绝，得到: %v", err)
 	}
 	first.release()
-	third, _, err := acquireInstance()
+	third, _, err := acquireInstance("/opt/prod/duckdb", 9495)
 	if err != nil {
 		t.Fatalf("释放后应可再次获取: %v", err)
 	}
@@ -289,7 +312,7 @@ func TestAcquireInstanceRejectsSecondDaemon(t *testing.T) {
 
 func TestAcquireInstanceReclaimsStaleState(t *testing.T) {
 	useTempInstanceLock(t)
-	stale := &instanceLock{dir: instanceLockPath()}
+	stale := &instanceLock{dir: instanceLockPath("/opt/prod/duckdb", 9495)}
 	if err := os.MkdirAll(stale.dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +320,7 @@ func TestAcquireInstanceReclaimsStaleState(t *testing.T) {
 	if err := stale.save(instanceState{OwnerPID: 2147483647, EnginePID: 2147483646, Port: 9495, CLI: "/opt/duckdb"}); err != nil {
 		t.Fatal(err)
 	}
-	lock, previous, err := acquireInstance()
+	lock, previous, err := acquireInstance("/opt/prod/duckdb", 9495)
 	if err != nil {
 		t.Fatalf("acquireInstance failed: %v", err)
 	}
@@ -388,6 +411,121 @@ func TestTerminateProcessKillsGroup(t *testing.T) {
 	_ = cmd.Wait()
 	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
 		t.Fatal("进程组终止后进程应非正常退出")
+	}
+}
+
+func TestParseEngineCmdline(t *testing.T) {
+	cli := "/opt/analysis/bin/duckdb/v2.0.1/osx_arm64/duckdb"
+	cmd := cli + " -cmd SET memory_limit='4GB'; LOAD quack; " +
+		"CALL quack_serve('quack:127.0.0.1:9496', token => 'xxx');"
+	p, ok := parseEngineCmdline(cmd, cli, 1234, 1234)
+	if !ok || p.PID != 1234 || p.PGID != 1234 || p.Port != 9496 {
+		t.Fatalf("parse = (%+v, %v), want pid/pgid=1234 port=9496", p, ok)
+	}
+	// 端口解析失败不影响身份判定，只是不做端口等待。
+	p, ok = parseEngineCmdline(cli+" -cmd CALL quack_serve('quack:localhost');", cli, 7, 0)
+	if !ok || p.PGID != 7 || p.Port != 0 {
+		t.Fatalf("no-port parse = (%+v, %v), want pgid=7 port=0", p, ok)
+	}
+	for _, bad := range []string{
+		"/other/duckdb -cmd CALL quack_serve('quack:127.0.0.1:9495');",
+		cli + " -cmd SELECT 1;",
+		"CALL quack_serve('quack:127.0.0.1:9495');",
+	} {
+		if _, ok := parseEngineCmdline(bad, cli, 1, 1); ok {
+			t.Errorf("不应识别为遗留引擎: %s", bad)
+		}
+	}
+}
+
+// startFakeEngineProc 起一个自带进程组、命令行里带 CLI 路径与 quack_serve 的假遗留引擎。
+func startFakeEngineProc(t *testing.T, cli string, port int) *exec.Cmd {
+	t.Helper()
+	// sh -c 的多余参数会进 $0/$1... 并出现在进程命令行里，正好模拟 CLI 路径与启动串；
+	// 脚本里放两条命令，避免 shell 把单一命令 exec 掉导致 argv 丢失。
+	cmd := exec.Command("sh", "-c", "sleep 30; true", cli,
+		fmt.Sprintf("CALL quack_serve('quack:127.0.0.1:%d')", port))
+	setProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { terminateProcess(cmd); _ = cmd.Wait() })
+	return cmd
+}
+
+func TestSweepOrphansKillsLeftover(t *testing.T) {
+	useTempInstanceLock(t)
+	cli := filepath.Join(t.TempDir(), "duckdb")
+	cmd := startFakeEngineProc(t, cli, 19495)
+
+	// 等进程枚举能看到它（ci 上 pgrep/proc 扫描有微小延迟）。
+	seen := false
+	for i := 0; i < 20; i++ {
+		for _, p := range listEngineProcesses(cli) {
+			if p.PID == cmd.Process.Pid {
+				seen = true
+			}
+		}
+		if seen {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !seen {
+		t.Skip("本环境无法枚举进程命令行，跳过清扫验证（锁内状态兜底仍生效）")
+	}
+
+	var events []string
+	sweepOrphans(context.Background(), Config{
+		OnEvent: func(kind, _ string) { events = append(events, kind) },
+	}, cli, 19495, 19495, nil)
+
+	_ = cmd.Wait()
+	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("遗留引擎应被整组终止")
+	}
+	if len(events) == 0 || events[0] != "orphan_reclaimed" {
+		t.Fatalf("events = %v, want [orphan_reclaimed]", events)
+	}
+}
+
+func TestSweepOrphansIgnoresForeignEngine(t *testing.T) {
+	useTempInstanceLock(t)
+	cli := filepath.Join(t.TempDir(), "duckdb")
+	foreign := filepath.Join(t.TempDir(), "other-duckdb")
+	cmd := startFakeEngineProc(t, foreign, 19496)
+
+	sweepOrphans(context.Background(), Config{}, cli, 19496, 19496, nil)
+	if !processAlive(cmd.Process.Pid) {
+		t.Fatal("不应终止 CLI 路径不匹配的 Quack 服务")
+	}
+}
+
+// 同 CLI 但端口落在别的实例域时不得 kill：模拟同机生产/测试两套部署共用 CLI 路径。
+func TestSweepOrphansIgnoresOtherPortDomain(t *testing.T) {
+	useTempInstanceLock(t)
+	cli := filepath.Join(t.TempDir(), "duckdb")
+	cmd := startFakeEngineProc(t, cli, 19595)
+
+	seen := false
+	for i := 0; i < 20; i++ {
+		for _, p := range listEngineProcesses(cli) {
+			if p.PID == cmd.Process.Pid {
+				seen = true
+			}
+		}
+		if seen {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !seen {
+		t.Skip("本环境无法枚举进程命令行，跳过区间隔离验证")
+	}
+
+	sweepOrphans(context.Background(), Config{}, cli, 19495, 19495, nil)
+	if !processAlive(cmd.Process.Pid) {
+		t.Fatal("端口区间外的同 CLI 实例不应被 kill")
 	}
 }
 

@@ -33,3 +33,6 @@ func processAlive(pid int) bool {
 	_, err := os.FindProcess(pid)
 	return err == nil
 }
+
+// listEngineProcesses 在 Windows 上不实现：引擎守护当前不支持 Windows（契约 10.5）。
+func listEngineProcesses(_ string) []engineProc { return nil }

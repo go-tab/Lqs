@@ -32,15 +32,16 @@ func terminateProcess(cmd *exec.Cmd) {
 	}
 }
 
-// killProcessGroup 按记录的引擎 PID 终止其进程组，用于回收本实例遗留的引擎。
-func killProcessGroup(pid int) error {
-	if pid <= 0 {
+// killProcessGroup 按进程组 ID 终止整组；取不到组时按单个 PID 兜底。
+// 引擎自成进程组（Setpgid），通常 pgid 就是引擎 PID。
+func killProcessGroup(pgid int) error {
+	if pgid <= 0 {
 		return nil
 	}
-	if err := syscall.Kill(-pid, syscall.SIGKILL); err == nil {
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err == nil {
 		return nil
 	}
-	return syscall.Kill(pid, syscall.SIGKILL)
+	return syscall.Kill(pgid, syscall.SIGKILL)
 }
 
 // processAlive 判断 PID 是否仍存在；EPERM 表示进程存在但无权发信号。

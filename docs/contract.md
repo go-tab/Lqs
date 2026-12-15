@@ -151,21 +151,26 @@ musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <d
 ### 7.3 启用与认证
 
 - 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。
-- 服务**只监听回环地址** `127.0.0.1`，起始端口 `9495`，候选端口被普通 TCP 服务占用时自动递增（上限起始端口 +100）；守护通过 `quack_serve('quack:127.0.0.1:<port>', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。宿主不得假定端口恒为 9495：实际端口由 `engine.Start` 的 `Options.OnReady` 回调 uri 或 `Handle.URI()` / `Status().Port` 给出。递增不会越过一个已有的 Quack 服务，见 7.3.1。
+- 服务**只监听回环地址** `127.0.0.1`，起始端口 `9495`，候选端口被普通 TCP 服务占用时自动递增，上限 `Options.PortMax`（缺省 `起始端口 +100`）；`PortMax == Port` 即把端口**指定死**。守护通过 `quack_serve('quack:127.0.0.1:<port>', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。宿主不得假定端口恒为 9495：实际端口由 `engine.Start` 的 `Options.OnReady` 回调 uri 或 `Handle.URI()` / `Status().Port` 给出。递增不会越过一个已有的 Quack 服务，见 7.3.1。
+- 同一台机器允许部署**多套系统**（如生产 + 测试），每套一个 duckdb serve：由部署方为每套显式指定**互不重叠**的端口区间（例：生产 `Port=9495, PortMax=9495`，测试 `Port=9595, PortMax=9595`）。缺省区间 `9495–9595` 只适用于单机单实例；多实例时不显式指定会因区间重叠而互相拒绝。实例域的完整定义见 7.3.1。
 - token 优先取 `LQS_QUACK_TOKEN`，为空时使用内置默认 token（开箱即用，保证 go-table1 等宿主可免手动配置连接）；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。token 管理与多 token/RBAC 属未来能力（见第 9 节）。
 - 扩展目录固定指向包内 `extensions/duckdb`，运行时不联网安装；运行时库目录指向 `lqs.env` 声明的 `LQS_LIB_DIR`，ODBC 注册指向 `LQS_ODBC_CONF`。
 - 就绪后守护按固定周期（默认 5s）用 `client.QuackClient` 执行 `SELECT 1` 探活；探活失败视为失活，按进程组终止引擎并进入重启流程，重启次数与最近错误可通过 `Status().Restarts` / `Status().LastError` 观察。周期探活属守护内部行为，不构成公开 exports。
 - 同一周期采集只读运行指标：引擎内 `duckdb_memory()` / `duckdb_temporary_files()` 的合计字节数、`duckdb_settings()` 里的实际限额、`quack_server_list()` / `quack_active_connections()` 的活动连接数，以及进程 RSS 与临时目录占用；采样失败只记录、不影响探活与重启。快照与最近事件通过 `Status()` 只读暴露，不落盘、不提供控制端点。
 - 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:<port>` 访问；URI 只允许本机。宿主必须消费 `OnReady` / `Handle.URI()` 给出的实际端口，不得写死 `9495`。
 
-### 7.3.1 单例、孤儿回收与进程组终止
+### 7.3.1 单例、遗留清扫与进程组终止
 
-- 守护启动时先取**跨进程单例锁**（临时目录下的锁目录，内含属主 PID 与引擎运行状态）；属主进程仍存活时**直接拒绝启动**并如实报错，不递增端口、不拉起第二个引擎（事件 `instance_busy`）。同时只允许一个内嵌引擎守护，因而一个端口只对应一个由本守护管理的服务。锁与状态文件属内部实现，宿主不得依赖其路径或格式。
-- 属主已不在（主进程被强杀 / OOM）而锁仍在，视为非正常退出：读锁内记录的引擎 PID 与实际端口，用无需 token 的 `GET /` 自描述端点判断该端口是否仍是 Quack 服务。
-  - 命中本实例遗留（记录端口上有 Quack 服务且引擎进程仍在）：**按进程组终止**并等端口释放，回收锁后正常启动（事件 `orphan_reclaimed`）；
-  - 端口上是别的 Quack 服务，或无法确认归属：**拒绝启动**（事件 `foreign_service`），不终止任何一方、不换端口；
-  - 端口被非 Quack 的普通 TCP 服务占用：按 7.3 的递增规则找下一个可用端口。
-- 引擎进程自成进程组，终止一律对整个进程组发 `SIGKILL`；Linux 上另设 `Pdeathsig`，父进程被强杀时由内核终止引擎进程。`ctx` 取消、就绪超时、周期探活失败与进程异常退出都走同一终止路径，确保「僵死 / 无法连接」的引擎连同其子进程一起被回收。systemd 部署以显式声明的 `KillMode=control-group`（默认值）作部署级兜底。
+- **实例域**：`(CLI 原始绝对路径, 端口区间 [Port, PortMax])`。单例锁、遗留清扫、端口选择与拒绝判定**全部只在本实例域内生效**，区间外的 Quack 服务一律不识别、不 kill、不参与递增判断。这样一台机器上可以有多个实例域（每套系统一个 duckdb serve），每个端口仍只对应一个服务；部署方须保证各域区间不重叠（见 7.3）。
+- 守护启动时先取按实例域派生的**跨进程单例锁**（临时目录下的锁目录，内含属主 PID 与引擎运行状态）；同域属主进程仍存活时**直接拒绝启动**并如实报错，不递增端口、不拉起第二个引擎（事件 `instance_busy`）。不同域的锁互不干扰。锁与状态文件属内部实现，宿主不得依赖其路径或格式。
+- **启动前遗留清扫**：目标是「本实例域内只留一个由本守护管理的 duckdb serve」，宁可复用既有端口也不新开服务、不多占资源。守护用多信号识别本域内历史遗留的 Quack 引擎进程，**按进程组整组 `SIGKILL`** 并等待端口释放后再选端口（事件 `orphan_reclaimed`，消息含清理数量）：
+  - 进程命令行含**本引擎 CLI 原始绝对路径**且含 `quack_serve(`（Linux 读 `/proc/<pid>/cmdline`，Darwin 用 `pgrep -fl`，Windows 无实现），并且从 `quack:127.0.0.1:<port>` 解析出的启动地址落在本域端口区间内 → 判定为本域的历史遗留；
+  - 端口解析失败或落在区间外时**不 kill**（只记日志）：前者由锁内状态兜底，后者属于别的实例域，避免两套系统互相 kill；
+  - 单例锁内记录的引擎 PID / 端口作为**兜底信号**：进程枚举不可用或漏检时，只要该 PID 仍存活且端口在本域内就整组终止；
+  - 上述信号彼此独立、任一项失败只记录日志不中断启动（检测容错优先）；重复命中同一 PID 只 kill 一次。
+- **连接不上也 kill**：清扫只看进程身份，不要求目标服务仍可连接；僵死、无响应、握手失败的遗留引擎同样整组终止。运行期同理：`ctx` 取消、就绪超时、周期探活失败（含连接不上）与进程异常退出都走同一进程组终止路径并重启。
+- 清扫后若**本域端口范围内**仍存在认不出归属的 Quack 服务：**拒绝启动**（事件 `foreign_service`），不 kill 别人的服务、也不换端口另起一个，避免同一实例域里出现两个 duckdb serve；端口只被非 Quack 的普通 TCP 服务占用时才按 7.3 递增。区间外的 Quack 服务属于别的实例域，不触发本域拒绝。
+- 引擎进程自成进程组，终止一律对整个进程组发 `SIGKILL`；Linux 上另设 `Pdeathsig`，父进程被强杀时由内核终止引擎进程。systemd 部署以显式声明的 `KillMode=control-group`（默认值）作部署级兜底。
 - **Quack 没有客户端连接池**：协议基于 HTTP，服务端有会话注册与租约（`quack_server_max_connections`、`quack_default_heartbeat_timeout`）、HTTP keep-alive（`quack_server_keep_alive_timeout`）；ADBC 客户端按会话心跳续租、关闭时发 `DisconnectMessage`，`http.Transport` 复用空闲连接。`client.QuackClient` 每次查询新建并关闭一个会话，不存在需要宿主治理的连接池；只读采样用 `quack_server_list()` 的 `active_connections` 观察活动连接数（`quack_active_connections()` 可核对明细），不改变任何服务端连接设置。
 
 ### 7.4 变更顺序
@@ -294,7 +299,7 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 
 | 符号 | 用途 |
 | --- | --- |
-| `Options` | 启动配置：`BundleDirs` / `ExtractDir` / `Token` / `Port` / `OnReady` / `Logger` |
+| `Options` | 启动配置：`BundleDirs` / `ExtractDir` / `Token` / `Port` / `PortMax` / `OnReady` / `Logger` |
 | `Start(ctx, Options) (*Handle, error)` | 解析并启动内嵌引擎，守护 goroutine 随 ctx 取消而停止 |
 | `Handle` | 运行句柄：`URI()` / `Token()` / `CLIPath()` / `Status()` |
 | `Status` | 状态快照：`State` / `Port` / `Restarts` / `LastError` 与 10.4 节追加的只读运行字段 |
@@ -308,7 +313,8 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 | `BundleDirs []string` | tarball 搜索目录（只扫顶层，不递归），如宿主发行根的 `analysis/`；为空时不做 tarball 发现 |
 | `ExtractDir string` | 解压根目录；为空时缺省为第一个搜索目录下的 `runtime/` |
 | `Token string` | Quack token；为空时依次回退环境变量 `LQS_QUACK_TOKEN`、`DefaultToken` |
-| `Port int` | 起始端口，默认 9495；被普通 TCP 服务占用时自动递增（上限起始端口 +100）；遇到已有 Quack 服务按 7.3.1 处理 |
+| `Port int` | 起始端口，默认 9495；被普通 TCP 服务占用时自动递增；遇到已有 Quack 服务按 7.3.1 处理 |
+| `PortMax int` | 递增上限，默认 `Port + 100`；`PortMax == Port` 表示固定端口。与 `Port` 一起定义实例域的端口区间（向后兼容追加） |
 | `OnReady func(uri, token string)` | 服务就绪后回调一次，uri 形如 `quack://127.0.0.1:<port>`，可直接用于配置 `client.QuackClient` |
 | `Logger *log.Logger` | 守护日志输出；为空时用标准 log |
 
@@ -318,7 +324,7 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 - 前两项未命中时，在 `BundleDirs` 中按第 11 节规则发现并解压 tarball，再按第 7 节解析 `lqs.env` 得到引擎。
 - **未发现任何可用引擎（含不支持的平台）时返回 `(nil, nil)`**，不视为错误；宿主据此跳过分析能力，其余行为不变。
 - 启动成功后守护 goroutine 持续运行：进程异常退出自动重启，就绪探测失败终止并重试；就绪后按 7.3 节周期探活，失活同样终止并重启；ctx 取消时停止引擎并退出。终止一律按 7.3.1 的进程组语义执行。
-- 单例锁、端口归属判定与本实例遗留回收沿用 7.3.1；已有别的 Quack 服务或别的守护实例时拒绝启动，`Start` 仍返回句柄，守护 goroutine 结束后 `Status().State` 为 `stopped`、`LastError` 与 `Events` 记录原因，宿主其余行为不变。
+- 单例锁、启动前遗留清扫与端口归属判定沿用 7.3.1 的实例域语义；同域已有认不出归属的 Quack 服务或别的守护实例时拒绝启动，`Start` 仍返回句柄，守护 goroutine 结束后 `Status().State` 为 `stopped`、`LastError` 与 `Events` 记录原因，宿主其余行为不变。不同域（不同 CLI 路径或互不重叠端口区间）可同时各起一个实例。
 - 就绪判定必须确认本守护刚拉起的引擎进程仍在，避免把同端口上的残留 Quack 服务误判为就绪。
 - 引擎只监听 `127.0.0.1`，认证与扩展约束沿用第 7.3 节。
 

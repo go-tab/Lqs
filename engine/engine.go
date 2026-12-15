@@ -44,7 +44,8 @@ type Options struct {
 	BundleDirs []string                // tarball 搜索目录（只扫顶层）；为空时不做 tarball 发现
 	ExtractDir string                  // 解压根目录；为空时缺省为第一个搜索目录下的 runtime/
 	Token      string                  // 为空时依次回退 LQS_QUACK_TOKEN、DefaultToken
-	Port       int                     // 起始端口，默认 9495，被占用时自动递增
+	Port       int                     // 起始端口，默认 9495，被普通 TCP 服务占用时自动递增
+	PortMax    int                     // 递增上限，默认 Port+100；等于 Port 时固定端口，与 Port 一起定义实例域区间
 	OnReady    func(uri, token string) // 服务就绪后回调一次
 	Logger     *log.Logger             // 守护日志输出；为空时用标准 log
 }
@@ -164,10 +165,11 @@ func Start(ctx context.Context, opts Options) (*Handle, error) {
 	var readyOnce sync.Once
 	go func() {
 		runErr := daemon.Run(ctx, daemon.Config{
-			Token:  token,
-			Port:   opts.Port,
-			Engine: eng,
-			Logger: logger,
+			Token:   token,
+			Port:    opts.Port,
+			PortMax: opts.PortMax,
+			Engine:  eng,
+			Logger:  logger,
 			OnPort: func(port, pid int) {
 				h.update(func(s *Status) {
 					s.State = StateRunning

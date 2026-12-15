@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,12 +11,89 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // Quack 服务的 / 自描述端点无需 token 即可识别（契约 7.3.1）。
 const quackEndpointMarker = "DuckDB Quack RPC endpoint"
+
+// quackPortPattern 从启动命令行里的 quack_serve('quack:127.0.0.1:<port>', ...) 取实际启动地址。
+var quackPortPattern = regexp.MustCompile(`quack:127\.0\.0\.1:(\d{2,5})`)
+
+// engineProc 是按命令行识别出的历史遗留 Quack 引擎进程（内部实现，非契约）。
+type engineProc struct {
+	PID  int
+	PGID int // 自成进程组时等于 PID；取不到 pgid 时用 PID 兜底
+	Port int // 从 quack_serve 启动地址解析，解析不到为 0
+}
+
+// parseEngineCmdline 用「CLI 原始路径 + quack_serve(」两个信号判定是否本引擎的历史遗留。
+// 端口解析失败不影响身份判定，体现检测容错：只少了端口释放等待这一项。
+func parseEngineCmdline(cmd, cliPath string, pid, pgid int) (engineProc, bool) {
+	if cliPath == "" || !strings.Contains(cmd, cliPath) || !strings.Contains(cmd, "quack_serve(") {
+		return engineProc{}, false
+	}
+	p := engineProc{PID: pid, PGID: pgid}
+	if p.PGID <= 0 {
+		p.PGID = pid
+	}
+	if m := quackPortPattern.FindStringSubmatch(cmd); m != nil {
+		p.Port, _ = strconv.Atoi(m[1])
+	}
+	return p, true
+}
+
+// sweepOrphans 在启动前清扫本实例域 (cli, [start, max]) 内的历史遗留 Quack 服务，
+// 保证该域只留一个由本守护管理的 duckdb serve。多信号彼此独立，单项失败只记录、不中断启动；
+// 清扫不要求服务仍可连接，僵死 / 连不上的遗留进程同样整组终止（契约 7.3.1）。
+// 区间外的进程属于别的实例域，一律不识别、不 kill。
+func sweepOrphans(ctx context.Context, cfg Config, cli string, start, max int, previous *instanceState) {
+	killed := make(map[int]bool)
+	var ports []int
+
+	kill := func(p engineProc) {
+		if p.PID <= 0 || killed[p.PID] || !processAlive(p.PID) {
+			return
+		}
+		if err := killProcessGroup(p.PGID); err != nil {
+			cfg.logf("lqs daemon: 清扫遗留引擎 %d 失败: %v", p.PID, err)
+			return
+		}
+		killed[p.PID] = true
+		if p.Port > 0 {
+			ports = append(ports, p.Port)
+		}
+	}
+
+	for _, p := range listEngineProcesses(cli) {
+		if p.PID == os.Getpid() {
+			continue
+		}
+		if p.Port < start || p.Port > max {
+			cfg.logf("lqs daemon: 同 CLI 进程 %d 的端口 %d 不在本实例域 %d-%d，跳过（不 kill 别的实例）", p.PID, p.Port, start, max)
+			continue
+		}
+		kill(p)
+	}
+	// 锁内状态作兜底：进程枚举不可用或漏检时仍能回收上一个实例拉起的引擎；
+	// 端口越界时不兜底，避免跨越实例域 kill。
+	if previous != nil && previous.EnginePID > 0 && previous.Port >= start && previous.Port <= max {
+		kill(engineProc{PID: previous.EnginePID, PGID: previous.EnginePID, Port: previous.Port})
+	}
+
+	if len(killed) > 0 {
+		cfg.logf("lqs daemon: 已清扫 %d 个遗留 Quack 引擎进程", len(killed))
+		notifyEvent(cfg, "orphan_reclaimed", fmt.Sprintf("清扫 %d 个历史遗留引擎进程", len(killed)))
+	}
+	for _, port := range ports {
+		if !waitPortFree(ctx, port) {
+			cfg.logf("lqs daemon: 遗留端口 %d 未及时释放，交由端口归属判定处理", port)
+		}
+	}
+}
 
 // instanceState 是单例锁目录内记录的运行状态，属内部实现，非契约。
 type instanceState struct {
@@ -31,15 +109,17 @@ type instanceLock struct {
 	dir string
 }
 
-// instanceLockPath 便于测试注入；正式运行固定在临时目录，不写死绝对路径。
-var instanceLockPath = func() string {
-	return filepath.Join(os.TempDir(), "lqs-embedded-engine.lock")
+// instanceLockPath 按实例域 (CLI 原始路径, 起始端口) 派生锁目录名，便于测试注入；
+// 正式运行固定在临时目录，不写死绝对路径。不同域各有自己的锁，互不阻挡。
+var instanceLockPath = func(cli string, startPort int) string {
+	sum := sha256.Sum256([]byte(cli + ":" + strconv.Itoa(startPort)))
+	return filepath.Join(os.TempDir(), fmt.Sprintf("lqs-engine-%x.lock", sum[:8]))
 }
 
-// acquireInstance 取单例锁；返回锁句柄与上次非正常退出遗留的状态（若有）。
-// 属主仍存活时直接拒绝，不递增端口、不拉起第二个引擎。
-func acquireInstance() (*instanceLock, *instanceState, error) {
-	l := &instanceLock{dir: instanceLockPath()}
+// acquireInstance 取实例域内的单例锁；返回锁句柄与上次非正常退出遗留的状态（若有）。
+// 同域属主仍存活时直接拒绝，不递增端口、不拉起第二个引擎。
+func acquireInstance(cli string, startPort int) (*instanceLock, *instanceState, error) {
+	l := &instanceLock{dir: instanceLockPath(cli, startPort)}
 	var previous *instanceState
 	for attempt := 0; attempt < 3; attempt++ {
 		err := os.Mkdir(l.dir, 0700)

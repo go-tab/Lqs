@@ -67,11 +67,13 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `用法：
-  lqs serve [-addr 127.0.0.1:9080]   启动 Web 控制台（默认）
+  lqs serve [-addr 127.0.0.1:9080] [-p 9495] [-pmax 9495] [-no-daemon]
+                                     启动 Web 控制台（默认）
   lqs query -f query.sql             执行 SQL（配置取已保存值）
   lqs query -sql "SELECT 1"          执行内联 SQL
-  lqs daemon [-token TOKEN] [-p 9495] 启动并守护 DuckDB Quack 服务
-  lqs discover                       自动发现本机 DuckDB Quack 服务器
+  lqs daemon [-token TOKEN] [-p 9495] [-pmax 9495]
+                                     启动并守护 DuckDB Quack 服务
+  lqs discover [-p 9495]             自动发现本机 DuckDB Quack 服务器
   lqs version                        打印版本`)
 }
 
@@ -88,7 +90,13 @@ func runServe(args []string) {
 	flags := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := flags.String("addr", "127.0.0.1:9080", "Web 控制台监听地址（仅本机）")
 	noDaemon := flags.Bool("no-daemon", false, "不自动启动内置 DuckDB daemon")
+	port := flags.Int("p", 9495, "内嵌引擎起始端口（多套系统时各自指定，互不重叠）")
+	portMax := flags.Int("pmax", 0, "内嵌引擎端口上限，0 表示 p+100；pmax==p 即固定端口")
 	_ = flags.Parse(args)
+	maxPort := *port + 100
+	if *portMax > 0 {
+		maxPort = *portMax
+	}
 
 	host, _, err := net.SplitHostPort(*addr)
 	if err != nil {
@@ -123,7 +131,8 @@ func runServe(args []string) {
 	if !*noDaemon {
 		h, err := engine.Start(ctx, engine.Options{
 			BundleDirs: serveBundleDirs(),
-			Port:       9495,
+			Port:       *port,
+			PortMax:    *portMax,
 			OnReady: func(uri, token string) {
 				if _, portStr, splitErr := net.SplitHostPort(strings.TrimPrefix(uri, "quack://")); splitErr == nil {
 					if port, convErr := strconv.Atoi(portStr); convErr == nil {
@@ -160,7 +169,7 @@ func runServe(args []string) {
 
 	fmt.Fprintf(os.Stderr, "Lqs Web 控制台：http://%s/lqs/\n", *addr)
 	if !*noDaemon {
-		fmt.Fprintf(os.Stderr, "内置 DuckDB：自动启动中（端口 9495 起，被占用时递增）\n")
+		fmt.Fprintf(os.Stderr, "内置 DuckDB：自动启动中（端口 %d 起，上限 %d）\n", *port, maxPort)
 	}
 
 	// 优雅关闭：ctx 取消时关闭 server
@@ -240,7 +249,8 @@ func runVersion() {
 func runDaemon(args []string) {
 	flags := flag.NewFlagSet("daemon", flag.ExitOnError)
 	token := flags.String("token", "", "Quack 认证 token（默认取环境变量 LQS_QUACK_TOKEN，再否则用内置默认）")
-	port := flags.Int("p", 0, "Quack 监听端口（默认 9495）")
+	port := flags.Int("p", 0, "Quack 起始监听端口（默认 9495）")
+	portMax := flags.Int("pmax", 0, "端口上限，0 表示 p+100；pmax==p 即固定端口")
 	_ = flags.Parse(args)
 
 	resolved := strings.TrimSpace(*token)
@@ -262,8 +272,9 @@ func runDaemon(args []string) {
 	}()
 
 	if err := daemon.Run(ctx, daemon.Config{
-		Token: resolved,
-		Port:  *port,
+		Token:   resolved,
+		Port:    *port,
+		PortMax: *portMax,
 	}); err != nil {
 		log.Fatalf("lqs daemon: %v", err)
 	}
@@ -279,6 +290,7 @@ func runDiscover(args []string) {
 	scanDepth := flags.Int("scan-depth", 3, "路径扫描深度")
 	timeoutMS := flags.Int("timeout-ms", 500, "单端口探测超时（毫秒）")
 	token := flags.String("token", "", "可选 token，用于探测运行中服务器的版本")
+	knownPort := flags.Int("p", 9495, "内嵌服务端口，用于自动填入该端口的 token")
 	_ = flags.Parse(args)
 
 	opts := discovery.DefaultOptions()
@@ -318,7 +330,7 @@ func runDiscover(args []string) {
 	if embeddedToken == "" {
 		embeddedToken = "lqs-quack-token"
 	}
-	opts.KnownTokens = map[int]string{9495: embeddedToken}
+	opts.KnownTokens = map[int]string{*knownPort: embeddedToken}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

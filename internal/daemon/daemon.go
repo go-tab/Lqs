@@ -61,13 +61,6 @@ func Run(ctx context.Context, cfg Config) error {
 		eng = resolved
 	}
 
-	lock, previous, err := acquireInstance()
-	if err != nil {
-		notifyEvent(cfg, "instance_busy", err.Error())
-		return err
-	}
-	defer lock.release()
-
 	startPort := cfg.Port
 	if startPort <= 0 {
 		startPort = defaultPort
@@ -76,6 +69,18 @@ func Run(ctx context.Context, cfg Config) error {
 	if portMax <= 0 {
 		portMax = startPort + 100
 	}
+
+	// 实例域 = (CLI 原始路径, 端口区间)：锁与清扫都只在该域内生效。
+	lock, previous, err := acquireInstance(eng.CLI, startPort)
+	if err != nil {
+		notifyEvent(cfg, "instance_busy", err.Error())
+		return err
+	}
+	defer lock.release()
+
+	// 启动前清扫本域的历史遗留 Quack 服务（含连不上的僵死进程），复用端口而非另起一个。
+	sweepOrphans(ctx, cfg, eng.CLI, startPort, portMax, previous)
+
 	readyTimeout := cfg.ReadyTimeout
 	if readyTimeout <= 0 {
 		readyTimeout = defaultReadyTimeout
