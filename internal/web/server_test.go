@@ -32,6 +32,32 @@ func TestIndexPage(t *testing.T) {
 	}
 }
 
+func TestEngineStatusReadOnly(t *testing.T) {
+	useTempHistory(t)
+	handler := Handler()
+
+	get := httptest.NewRecorder()
+	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/lqs/api/engine/status", nil))
+	if get.Code != http.StatusOK {
+		t.Fatalf("GET engine/status = %d, want 200", get.Code)
+	}
+	var status struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(get.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.State != "stopped" {
+		t.Fatalf("未启用引擎时 state = %q, want stopped", status.State)
+	}
+
+	post := httptest.NewRecorder()
+	handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/lqs/api/engine/status", nil))
+	if post.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST engine/status = %d, want 405", post.Code)
+	}
+}
+
 func TestQueryRejectsGetAndEmptySQL(t *testing.T) {
 	useTempHistory(t)
 	handler := Handler()

@@ -39,3 +39,31 @@ export interface WorkerQueryResult {
   truncated: boolean
   duration_ms: number
 }
+
+// 与 Go 端 engine.Status / engine.EngineEvent 对齐（只读快照）
+export interface EngineEvent {
+  at: string
+  kind: string
+  message: string
+}
+
+export interface EngineStatus {
+  state: string
+  port: number
+  restarts: number
+  last_error: string
+  platform: string
+  duckdb_version: string
+  cli_path: string
+  env_path: string
+  extract_dir: string
+  pid: number
+  memory_limit: string
+  max_temp_dir_size: string
+  threads: number
+  rss_bytes: number
+  engine_memory_bytes: number
+  temp_bytes: number
+  last_sample_at: string
+  events: EngineEvent[]
+}

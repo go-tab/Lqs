@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/go-tab/lqs/client"
+	"github.com/go-tab/lqs/engine"
 	"github.com/go-tab/lqs/internal/discovery"
 	"github.com/go-tab/lqs/internal/service"
 )
@@ -66,9 +67,10 @@ type webApp struct {
 	query           *service.QueryService
 	history         *HistoryStore
 	historyErr      error
-	embeddedPort    *int   // 内置 DuckDB 服务的实际端口（指针，daemon 就绪后实时更新）
-	embeddedToken   string // 内置 DuckDB 服务的 token
-	embeddedCLIPath string // 内置 DuckDB 引擎的 CLI 绝对路径，用于去重已被内置服务占用的 potential
+	embeddedPort    *int           // 内置 DuckDB 服务的实际端口（指针，daemon 就绪后实时更新）
+	embeddedToken   string         // 内置 DuckDB 服务的 token
+	embeddedCLIPath string         // 内置 DuckDB 引擎的 CLI 绝对路径，用于去重已被内置服务占用的 potential
+	engineHandle    *engine.Handle // 内置引擎句柄，状态页只读快照的唯一来源
 }
 
 func newWebApp() *webApp {
@@ -95,11 +97,12 @@ func Handler() http.Handler {
 // embeddedPort 是指针，daemon 就绪后会通过该指针更新实际端口，discover 实时读取。
 // embeddedCLIPath 是内置引擎的 CLI 绝对路径，用于让 discover 跳过已被内置服务
 // 占用的 potential 引擎（避免同一台引擎同时显示为「运行中」和「可启动」）。
-func HandlerWithEmbedded(embeddedPort *int, token, embeddedCLIPath string) http.Handler {
+func HandlerWithEmbedded(embeddedPort *int, token, embeddedCLIPath string, h *engine.Handle) http.Handler {
 	app := newWebApp()
 	app.embeddedPort = embeddedPort
 	app.embeddedToken = token
 	app.embeddedCLIPath = embeddedCLIPath
+	app.engineHandle = h
 	return app.router()
 }
 
@@ -132,9 +135,29 @@ func (a *webApp) router() http.Handler {
 	mux.HandleFunc(webBasePath+"/api/config", configHandler(a.config))
 	mux.HandleFunc(webBasePath+"/api/query", a.queryHandler)
 	mux.HandleFunc(webBasePath+"/api/discover", a.discoverHandler)
+	mux.HandleFunc(webBasePath+"/api/engine/status", a.engineStatusHandler)
 	mux.HandleFunc(webBasePath+"/api/history", a.historyHandler)
 	mux.HandleFunc(webBasePath+"/api/history/", a.historyHandler)
 	return mux
+}
+
+// engineStatusHandler 只读返回内嵌引擎的状态快照（契约 §1 / §10.4）。
+// 未启用内嵌引擎时返回 stopped 态与中性说明；不暴露 token、不含控制语义。
+func (a *webApp) engineStatusHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if a.engineHandle == nil {
+		_ = json.NewEncoder(w).Encode(engine.Status{
+			State:     engine.StateStopped,
+			LastError: "未启用内嵌引擎",
+		})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(a.engineHandle.Status())
 }
 
 // serveStatic 托管 /lqs/ 下内嵌的前端构建产物。

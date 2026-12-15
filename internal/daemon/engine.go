@@ -22,6 +22,7 @@ type Engine struct {
 	ODBCConf      string // odbcinst.ini 路径（可为空）
 	Platform      string // 平台名，如 osx_arm64 / linux_amd64_musl
 	DuckDBVersion string // 如 v2.0.1
+	EnvPath       string // 随包引擎的 lqs.env 绝对路径（供状态页展示部署位置，可为空）
 }
 
 // ResolveEngine 按契约 7.2 的优先级解析 DuckDB 引擎：
@@ -129,6 +130,7 @@ func EngineFromBundle(envPath string) (*Engine, error) {
 		CLI:           cli,
 		Platform:      vars["LQS_PLATFORM"],
 		DuckDBVersion: vars["LQS_DUCKDB_VERSION"],
+		EnvPath:       filepath.Join(bundleRoot, "lqs.env"),
 	}
 
 	if extDir := vars["LQS_EXT_DIR"]; extDir != "" {

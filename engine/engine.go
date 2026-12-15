@@ -22,6 +22,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/go-tab/lqs/internal/bundle"
 	"github.com/go-tab/lqs/internal/daemon"
@@ -48,12 +49,36 @@ type Options struct {
 	Logger     *log.Logger             // 守护日志输出；为空时用标准 log
 }
 
-// Status 是引擎的状态快照（契约 10.4）。
+// EngineEvent 是一条最近的守护事件（契约 10.4，只存内存）。
+type EngineEvent struct {
+	At      string `json:"at"`
+	Kind    string `json:"kind"`
+	Message string `json:"message"`
+}
+
+// Status 是引擎的状态快照（契约 10.4）。前四项为 v0.3.0 起就有的字段，
+// 其余为向后兼容追加的只读运行信息，供状态页展示。
 type Status struct {
-	State     string // starting / running / restarting / stopped
-	Port      int    // 实际监听端口，就绪前为 0
-	Restarts  int    // 累计重启次数
-	LastError string // 最近一次失败原因，可空
+	State     string `json:"state"`
+	Port      int    `json:"port"`
+	Restarts  int    `json:"restarts"`
+	LastError string `json:"last_error"`
+
+	Platform      string `json:"platform"`
+	DuckDBVersion string `json:"duckdb_version"`
+	CLIPath       string `json:"cli_path"`
+	EnvPath       string `json:"env_path"`
+	ExtractDir    string `json:"extract_dir"`
+	PID           int    `json:"pid"`
+
+	MemoryLimit       string        `json:"memory_limit"`
+	MaxTempDirSize    string        `json:"max_temp_dir_size"`
+	Threads           int           `json:"threads"`
+	RSSBytes          int64         `json:"rss_bytes"`
+	EngineMemoryBytes int64         `json:"engine_memory_bytes"`
+	TempBytes         int64         `json:"temp_bytes"`
+	LastSampleAt      string        `json:"last_sample_at"`
+	Events            []EngineEvent `json:"events"`
 }
 
 // Handle 是运行中引擎的句柄，方法均可并发调用。
@@ -80,11 +105,13 @@ func (h *Handle) Token() string { return h.token }
 // CLIPath 返回实际使用的 DuckDB CLI 绝对路径。
 func (h *Handle) CLIPath() string { return h.cliPath }
 
-// Status 返回当前状态快照。
+// Status 返回当前状态快照（只读副本，事件列表一并拷贝）。
 func (h *Handle) Status() Status {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.status
+	s := h.status
+	s.Events = append([]EngineEvent(nil), h.status.Events...)
+	return s
 }
 
 func (h *Handle) update(fn func(*Status)) {
@@ -115,10 +142,21 @@ func Start(ctx context.Context, opts Options) (*Handle, error) {
 	}
 
 	token := resolveToken(opts.Token)
+	memLimit, tempLimit, threads := daemon.DefaultLimits()
 	h := &Handle{
 		token:   token,
 		cliPath: eng.CLI,
-		status:  Status{State: StateStarting},
+		status: Status{
+			State:          StateStarting,
+			Platform:       eng.Platform,
+			DuckDBVersion:  eng.DuckDBVersion,
+			CLIPath:        eng.CLI,
+			EnvPath:        eng.EnvPath,
+			ExtractDir:     extractDirOf(eng.EnvPath),
+			MemoryLimit:    memLimit,
+			MaxTempDirSize: tempLimit,
+			Threads:        threads,
+		},
 	}
 
 	var readyOnce sync.Once
@@ -128,10 +166,11 @@ func Start(ctx context.Context, opts Options) (*Handle, error) {
 			Port:   opts.Port,
 			Engine: eng,
 			Logger: logger,
-			OnPort: func(port int) {
+			OnPort: func(port, pid int) {
 				h.update(func(s *Status) {
 					s.State = StateRunning
 					s.Port = port
+					s.PID = pid
 				})
 				readyOnce.Do(func() {
 					if opts.OnReady != nil {
@@ -146,6 +185,29 @@ func Start(ctx context.Context, opts Options) (*Handle, error) {
 					s.LastError = lastErr
 				})
 			},
+			OnSample: func(m daemon.Metrics) {
+				h.update(func(s *Status) {
+					s.RSSBytes = m.RSSBytes
+					s.EngineMemoryBytes = m.EngineMemoryBytes
+					s.TempBytes = m.TempBytes
+					s.MemoryLimit = m.MemoryLimit
+					s.MaxTempDirSize = m.MaxTempDirSize
+					s.Threads = m.Threads
+					s.LastSampleAt = m.At.Format(time.RFC3339)
+				})
+			},
+			OnEvent: func(kind, message string) {
+				h.update(func(s *Status) {
+					s.Events = append(s.Events, EngineEvent{
+						At:      time.Now().Format(time.RFC3339),
+						Kind:    kind,
+						Message: message,
+					})
+					if len(s.Events) > 20 {
+						s.Events = s.Events[len(s.Events)-20:]
+					}
+				})
+			},
 		})
 		h.update(func(s *Status) {
 			s.State = StateStopped
@@ -155,6 +217,14 @@ func Start(ctx context.Context, opts Options) (*Handle, error) {
 		})
 	}()
 	return h, nil
+}
+
+// extractDirOf 从 <解压根>/v<版本>-<平台>/lqs.env 反推解压根目录。
+func extractDirOf(envPath string) string {
+	if envPath == "" {
+		return ""
+	}
+	return filepath.Dir(filepath.Dir(envPath))
 }
 
 // resolveEngine 按契约 7.2 优先级解析引擎；前两项未命中时走 tarball 发现与解压。

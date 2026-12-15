@@ -196,7 +196,8 @@ LQS_ENV_FILE=dist/lqs.env lqs daemon
 - `lqs.env` 查找顺序：`LQS_ENV_FILE` 环境变量 → 可执行文件同目录 → 当前目录 → 当前目录的 `dist/`
 - 服务只监听回环地址 `127.0.0.1`，端口从 `9495` 起，被占用时自动递增（宿主经 `engine.Start` 的 `OnReady` 拿实际端口，不要写死 9495）
 - 扩展目录指向包内 `extensions/duckdb`，运行时不联网安装
-- 就绪后每 5s 执行一次 `SELECT 1` 探活，进程活着但服务失活时终止并自动重启
+- 就绪后每 5s 执行一次 `SELECT 1` 探活，进程活着但服务失活时终止并自动重启；同一周期采集内存/临时目录占用与最近守护事件，只进内存快照、不落盘
+- 资源限额默认定死在守护内部（契约 7.2.1）：`memory_limit=4GB`、`max_temp_directory_size=4GB`、`threads=min(CPU 核数, 4)`、`preserve_insertion_order=false`、`max_execution_time=600000` 毫秒；集中在 `-cmd` 启动串一处设置，GLOBAL 生效，宿主不提供配置项。进程级硬边界由部署侧 systemd 单元 `MemoryMax` 兜底
 - 收到 `SIGINT`/`SIGTERM` 时优雅退出
 
 针对老旧 Linux，官方 release 提供 musl 平台 CLI；扩展仓库有对应 `linux_*_musl` 目录。`cmd/fetch-cli` 会自动从 Alpine 官方仓库提取 musl 加载器与 C++/运行时并随包，无需参数；只有用本地加载器覆盖时才设 `MUSL_LOADER`。详见 `docs/contract.md` 第 7 节。
@@ -223,9 +224,10 @@ lqs discover --port-range 9490-9500 --scan-paths /opt/lqs,. --token my-secret-to
 
 `lqs serve` 启动的 Web 控制台由独立前端项目 `web/`（Vite + React + TypeScript）构建，构建产物内嵌进 Go 二进制，一个文件即用。
 
-三个页面（左侧菜单 + 右侧内容布局）：
+四个页面（左侧菜单 + 右侧内容布局，hash 导航）：
 - **服务器发现**：调用 `GET /lqs/api/discover`，列表展示运行中/可启动的服务器，点击自动填入连接
 - **查询控制台**：手动或自动填入 URI + token，执行只读 SQL，表格展示结果
+- **引擎状态**：`GET /lqs/api/engine/status` 只读快照，30 秒刷新，展示状态机、部署位置、资源/限额与最近守护事件；无图表、无历史库、无控制操作
 - **连接配置**：持久化 URI、token、文件根目录、最大行数、超时
 
 ### 快速开始

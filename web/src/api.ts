@@ -1,4 +1,4 @@
-import type { ConfigView, DiscoveredServer, WorkerQueryResult } from './types'
+import type { ConfigView, DiscoveredServer, EngineStatus, WorkerQueryResult } from './types'
 
 // 跟随 Vite base（/lqs/），保证生产与开发态路径一致。
 const API = `${import.meta.env.BASE_URL}api`.replace(/\/$/, '')
@@ -37,6 +37,10 @@ export async function discover(params?: {
   if (params?.timeout_ms) qs.set('timeout_ms', String(params.timeout_ms))
   if (params?.token) qs.set('token', params.token)
   return request<{ ok: boolean; servers: DiscoveredServer[] }>(`/discover?${qs.toString()}`)
+}
+
+export async function getEngineStatus(): Promise<EngineStatus> {
+  return request<EngineStatus>('/engine/status')
 }
 
 export async function getConfig(): Promise<ConfigView> {

@@ -118,6 +118,7 @@ func runServe(args []string) {
 		embeddedToken = engine.DefaultToken
 	}
 	var embeddedCLIPath string
+	var engineHandle *engine.Handle
 
 	if !*noDaemon {
 		h, err := engine.Start(ctx, engine.Options{
@@ -136,6 +137,7 @@ func runServe(args []string) {
 			log.Printf("lqs serve: 内置引擎启动失败（不影响 Web 控制台）: %v", err)
 		}
 		if h != nil {
+			engineHandle = h
 			embeddedCLIPath = h.CLIPath()
 			embeddedToken = h.Token()
 		} else if err == nil {
@@ -146,7 +148,7 @@ func runServe(args []string) {
 	// 构造带内置服务信息的 handler；embeddedPort 指针让 discover 实时读取实际端口
 	var handler http.Handler
 	if !*noDaemon {
-		handler = web.HandlerWithEmbedded(embeddedPort, embeddedToken, embeddedCLIPath)
+		handler = web.HandlerWithEmbedded(embeddedPort, embeddedToken, embeddedCLIPath, engineHandle)
 	} else {
 		handler = web.Handler()
 	}

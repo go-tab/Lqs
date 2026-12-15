@@ -2,16 +2,18 @@ import { useEffect, useState } from 'react'
 import Discovery from './components/Discovery'
 import QueryConsole from './components/QueryConsole'
 import Config from './components/Config'
+import EngineStatus from './components/EngineStatus'
 
-type Tab = 'discover' | 'query' | 'config'
+type Tab = 'discover' | 'query' | 'config' | 'engine'
 
 const NAV_ITEMS: { key: Tab; label: string; icon: string; desc: string }[] = [
   { key: 'discover', label: '服务器发现', icon: '🔍', desc: '扫描端口与路径' },
   { key: 'query', label: '查询控制台', icon: '⚡', desc: '执行只读 SQL' },
+  { key: 'engine', label: '引擎状态', icon: '📊', desc: '运行与资源快照' },
   { key: 'config', label: '连接配置', icon: '⚙️', desc: '持久化连接参数' },
 ]
 
-const VALID_TABS = new Set<Tab>(['discover', 'query', 'config'])
+const VALID_TABS = new Set<Tab>(['discover', 'query', 'config', 'engine'])
 
 function tabFromHash(): Tab {
   const raw = window.location.hash.replace(/^#\/?/, '')
@@ -77,6 +79,7 @@ export default function App() {
           />
         )}
         {tab === 'query' && <QueryConsole />}
+        {tab === 'engine' && <EngineStatus />}
         {tab === 'config' && <Config />}
       </main>
     </div>

@@ -20,7 +20,7 @@
 
 Web 控制台是同一 module 里的可安装应用：浏览器表单配置 Quack 地址/token/文件根目录、声明附件、提交 SQL，`POST /lqs/api/query` 经 `internal/service`（统一查询服务）调用 `client.Worker` 引擎适配器执行，并把 `WorkerQueryResult` 回给前端表格。CLI 的 `lqs query` 走同一服务层；更换引擎只替换 `WorkerFactory`，Web 与 CLI 不受影响。`internal/service` 属内部实现，不是公开契约。配置持久化在 Web 壳层（用户配置目录 `os.UserConfigDir()/lqs/config.json`，权限 0600，`LQS_CONFIG` 可覆盖）；`GET /lqs/api/config` 不回显 token 明文，查询请求留空地址/token 时回退到已保存配置。Web 服务只允许本机访问。它不改变 `client` 包的库契约。
 
-Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:9080/lqs/#query`），与同一主机/同一反代入口上的其他项目共存；项目内导航用 hash（`#discover` / `#query` / `#config`），服务器不需要为前端路由配置 SPA history fallback。前端资源路径与 API 路径都带该前缀，后端只注册 `/lqs/` 下的路由，不再占用根路径。
+Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:9080/lqs/#query`），与同一主机/同一反代入口上的其他项目共存；项目内导航用 hash（`#discover` / `#query` / `#engine` / `#config`），服务器不需要为前端路由配置 SPA history fallback。前端资源路径与 API 路径都带该前缀，后端只注册 `/lqs/` 下的路由，不再占用根路径。
 
 ### Web 壳层本地 API（应用内部，不属于 `client` 公开契约）
 
@@ -31,8 +31,9 @@ Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:90
 | `GET` | `/lqs/api/history?limit=50` | 按时间倒序读取历史；`limit` 默认 50、上限 500 |
 | `DELETE` | `/lqs/api/history/<id>` | 删除单条历史 |
 | `DELETE` | `/lqs/api/history` | 清空全部历史 |
+| `GET` | `/lqs/api/engine/status` | 只读返回内嵌引擎的运行状态快照（`engine.Status()` 原样），供状态页轮询 |
 
-`lqs serve` 启动时自动用纯 Go SQLite（`modernc.org/sqlite`，零 CGO）创建 `os.UserConfigDir()/lqs/history.sqlite3`，权限 0600，可用 `LQS_HISTORY_DB` 覆盖；只保留最近 500 条。每条历史包含 `id` / `created_at` / `sql` / `ok` / `row_count` / `truncated` / `duration_ms` / `error` / `attachments`（仅 alias/type）。token、附件 path/sheet/range/header、允许根目录与数据源凭据不得入库；已知敏感串会从入库的 SQL 与错误文本中替换为 `[已脱敏]`。这些 API 仅供内嵌单页调试使用，宿主不得依赖它们作为业务接口。
+`lqs serve` 启动时自动用纯 Go SQLite（`modernc.org/sqlite`，零 CGO）创建 `os.UserConfigDir()/lqs/history.sqlite3`，权限 0600，可用 `LQS_HISTORY_DB` 覆盖；只保留最近 500 条。每条历史包含 `id` / `created_at` / `sql` / `ok` / `row_count` / `truncated` / `duration_ms` / `error` / `attachments`（仅 alias/type）。token、附件 path/sheet/range/header、允许根目录与数据源凭据不得入库；已知敏感串会从入库的 SQL 与错误文本中替换为 `[已脱敏]`。这些 API 仅供内嵌单页调试使用，宿主不得依赖它们作为业务接口。`/lqs/api/engine/status` 只读、不含控制语义，宿主侧的状态真源始终是 `engine.Handle.Status()`（见 10.4）。
 
 ## 2. Go module 公开 exports（`client` 包）
 
@@ -117,6 +118,23 @@ musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <d
 
 `LQS_LIB_DIR` 非空且目录存在时，守护须把该目录加入 musl 加载器的库搜索路径；`LQS_ODBC_CONF` 非空且文件存在时写入 `ODBCINSTINI`。两者只作用于分析引擎进程，不得影响宿主主进程。
 
+### 7.2.1 启动期资源限额（默认定死）
+
+引擎以 **Quack 服务方式**运行：一个 `duckdb -cmd "..."` 进程里由 `quack` 扩展起 `quack_serve`，所有经 quack 协议接入的客户端共享**同一个 DuckDB 实例**。因此 `memory_limit`、`max_temp_directory_size`、`threads` 等设置统一在 `-cmd` 串里、**在 `quack_serve` 之前**一次性设好，均为 `GLOBAL` scope（可用 `duckdb_settings()` 核对），对服务实例全局生效；不需要每个客户端或每条查询重复设置，宿主也不得自行设置或覆盖。
+
+默认值定死在守护内部，集中在一处（不提供宿主配置项）：
+
+| 设置 | 定值 | 说明 |
+| --- | --- | --- |
+| `memory_limit` | `4GB` | 引擎缓冲管理器/中间结果上限；`4GB` 即 4×10⁹ 字节（`current_setting` 显示为 `3.7 GiB`）。**只约束缓冲管理器**，不是进程 RSS 硬上限 |
+| `max_temp_directory_size` | `4GB` | 溢写临时文件总量上限，避免吃满磁盘 |
+| `threads` | 运行时 CPU 核数与 4 的较小值 | 限制并发线程 |
+| `preserve_insertion_order` | `false` | 大结果集减少缓冲 |
+| `max_execution_time` | `600000`（毫秒） | 单查询兜底超时 |
+| `temp_directory` | 不额外设置 | 沿用包内默认；`max_temp_directory_size` 仍生效 |
+
+`memory_limit` 是引擎内软限制（官方 OOM 指南指出部分算子绕过缓冲管理器）。要形成进程级硬边界，由部署侧 systemd 单元的 `MemoryMax` / `CPUQuota` / `TasksMax` 兜底；这属部署选型，不改变本节的库契约。限额值在只读状态快照中回显，便于核对实际生效值。
+
 ### 7.3 启用与认证
 
 - 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。
@@ -124,6 +142,7 @@ musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <d
 - token 优先取 `LQS_QUACK_TOKEN`，为空时使用内置默认 token（开箱即用，保证 go-table1 等宿主可免手动配置连接）；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。token 管理与多 token/RBAC 属未来能力（见第 9 节）。
 - 扩展目录固定指向包内 `extensions/duckdb`，运行时不联网安装；运行时库目录指向 `lqs.env` 声明的 `LQS_LIB_DIR`，ODBC 注册指向 `LQS_ODBC_CONF`。
 - 就绪后守护按固定周期（默认 5s）用 `client.QuackClient` 执行 `SELECT 1` 探活；探活失败视为失活，终止引擎进程并进入重启流程，重启次数与最近错误可通过 `Status().Restarts` / `Status().LastError` 观察。周期探活属守护内部行为，不构成公开 exports。
+- 同一周期采集只读运行指标：引擎内 `duckdb_memory()` / `duckdb_temporary_files()` 的合计字节数、`duckdb_settings()` 里的实际限额，以及进程 RSS 与临时目录占用；采样失败只记录、不影响探活与重启。快照与最近事件通过 `Status()` 只读暴露，不落盘、不提供控制端点。
 - 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:<port>` 访问；URI 只允许本机。
 
 ### 7.4 变更顺序
@@ -255,7 +274,8 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 | `Options` | 启动配置：`BundleDirs` / `ExtractDir` / `Token` / `Port` / `OnReady` / `Logger` |
 | `Start(ctx, Options) (*Handle, error)` | 解析并启动内嵌引擎，守护 goroutine 随 ctx 取消而停止 |
 | `Handle` | 运行句柄：`URI()` / `Token()` / `CLIPath()` / `Status()` |
-| `Status` | 状态快照：`State` / `Port` / `Restarts` / `LastError` |
+| `Status` | 状态快照：`State` / `Port` / `Restarts` / `LastError` 与 10.4 节追加的只读运行字段 |
+| `EngineEvent` | 最近守护事件：`At` / `Kind` / `Message` |
 | `DefaultToken` | 内置默认 token 常量（`lqs-quack-token`） |
 
 ### 10.2 Options 字段
@@ -282,7 +302,10 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 - `URI()`：就绪后返回 `quack://127.0.0.1:<实际端口>`，就绪前为空串。
 - `Token()`：实际生效的 token。宿主不得把 token 明文写入日志。
 - `CLIPath()`：实际使用的 DuckDB CLI 绝对路径（供宿主做发现去重等辅助用途）。
-- `Status()` 返回快照：`State` 取 `starting` / `running` / `restarting` / `stopped`；`Port` 为实际监听端口（就绪前为 0）；`Restarts` 为累计重启次数；`LastError` 为最近一次失败原因（可空）。
+- `Status()` 返回快照：`State` 取 `starting` / `running` / `restarting` / `stopped`；`Port` 为实际监听端口（就绪前为 0）；`Restarts` 为累计重启次数；`LastError` 为最近一次失败原因（可空）。以下均为**向后兼容追加**的只读字段，供状态页展示，宿主不得据此改写引擎行为：
+  - 部署位置：`Platform` / `DuckDBVersion` / `CLIPath` / `EnvPath` / `ExtractDir` / `PID`；
+  - 限额与资源：`MemoryLimit` / `MaxTempDirSize` / `Threads` / `RSSBytes` / `EngineMemoryBytes` / `TempBytes` / `LastSampleAt`；
+  - `Events []EngineEvent`：最近守护事件（启动、就绪、探活失败、重启、停止），最多 20 条、只存内存；`At` 为 RFC3339 时间串，`Kind` 为事件类别，`Message` 为脱敏描述（不含 token）。
 
 ### 10.5 平台边界
 

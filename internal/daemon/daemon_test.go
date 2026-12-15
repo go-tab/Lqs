@@ -168,6 +168,16 @@ func TestBuildQuackArgs(t *testing.T) {
 	if !strings.Contains(joined, "allow_other_hostname => true") {
 		t.Errorf("args missing allow_other_hostname: %s", joined)
 	}
+	if !strings.Contains(joined, "SET memory_limit='4GB'") ||
+		!strings.Contains(joined, "SET max_temp_directory_size='4GB'") ||
+		!strings.Contains(joined, "SET preserve_insertion_order=false") ||
+		!strings.Contains(joined, "SET max_execution_time=600000") ||
+		!strings.Contains(joined, "SET threads=") {
+		t.Errorf("args missing default resource limits: %s", joined)
+	}
+	if strings.Index(joined, "SET memory_limit") > strings.Index(joined, "LOAD quack") {
+		t.Errorf("limits must be set before quack_serve/LOAD: %s", joined)
+	}
 	if strings.Contains(joined, "-serve") {
 		t.Errorf("args should not use -serve (use quack_serve function): %s", joined)
 	}
@@ -229,5 +239,32 @@ func TestSuperviseProbeFailureKillsProcess(t *testing.T) {
 	}
 	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
 		t.Fatal("进程应在探活失败后被终止")
+	}
+}
+
+func TestDefaultLimits(t *testing.T) {
+	mem, temp, threads := DefaultLimits()
+	if mem != "4GB" || temp != "4GB" {
+		t.Fatalf("limits = %q/%q, want 4GB/4GB", mem, temp)
+	}
+	if threads < 1 || threads > 4 {
+		t.Fatalf("threads = %d, want 1..4", threads)
+	}
+}
+
+func TestAsInt64AndDirSize(t *testing.T) {
+	for in, want := range map[interface{}]int64{
+		int64(42): 42, int(7): 7, float64(9): 9, "123": 123, nil: 0,
+	} {
+		if got := asInt64(in); got != want {
+			t.Errorf("asInt64(%v) = %d, want %d", in, got, want)
+		}
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.tmp"), []byte("12345"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := dirSize(dir); got != 5 {
+		t.Fatalf("dirSize = %d, want 5", got)
 	}
 }

@@ -19,6 +19,12 @@ const (
 	defaultRetryDelay   = 2 * time.Second
 	defaultHealthPeriod = 5 * time.Second
 	defaultToken        = "lqs-quack-token"
+
+	// 引擎资源限额（契约 7.2.1）：默认定死，集中一处，不提供宿主配置项。
+	defaultMemoryLimit    = "4GB"
+	defaultMaxTempDirSize = "4GB"
+	defaultMaxExecTimeMS  = 600000
+	defaultMaxThreads     = 4
 )
 
 // Config 是守护进程的运行配置。
@@ -31,8 +37,10 @@ type Config struct {
 	HealthPeriod time.Duration                      // 就绪后健康检查周期
 	Engine       *Engine                            // 已解析的引擎；为空时调用 ResolveEngine
 	Logger       *log.Logger                        // 守护日志输出；为空时用标准 log
-	OnPort       func(port int)                     // 实际监听端口确定后回调（启动成功时调用一次）
+	OnPort       func(port, pid int)                // 实际监听端口与引擎进程号确定后回调
 	OnRestart    func(restarts int, lastErr string) // 每次进入重启前回调（供宿主维护状态）
+	OnSample     func(Metrics)                      // 周期采样结果（只读，供状态页展示）
+	OnEvent      func(kind, message string)         // 守护事件（供状态页展示最近事件）
 }
 
 // Run 启动 Quack 服务并持续守护，直到 ctx 被取消。
@@ -80,17 +88,41 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("端口 %d-%d 均被占用: %w", startPort, portMax, err)
 	}
 
-	cfg.logf("lqs daemon: 引擎=%s 平台=%s 版本=%s 端口=%d", eng.CLI, eng.Platform, eng.DuckDBVersion, port)
+	cfg.logf("lqs daemon: 引擎=%s 平台=%s 版本=%s 端口=%d 限额=%s/%s",
+		eng.CLI, eng.Platform, eng.DuckDBVersion, port, defaultMemoryLimit, defaultMaxTempDirSize)
+	notifyEvent(cfg, "starting", fmt.Sprintf("启动引擎（%s %s，端口 %d）", eng.Platform, eng.DuckDBVersion, port))
+
+	// 一个周期同时完成探活与指标采样；采样失败只记录，不影响探活与重启判定。
+	probe := func(probeCtx context.Context, pid int) error {
+		if err := probeQuack(probeCtx, port, token); err != nil {
+			return err
+		}
+		if cfg.OnSample == nil {
+			return nil
+		}
+		m, err := collectMetrics(probeCtx, port, token, pid)
+		if err != nil {
+			cfg.logf("lqs daemon: 指标采样失败: %v", err)
+			return nil
+		}
+		cfg.OnSample(m)
+		if m.RSSBytes > limitAlertRSS || m.TempBytes > limitAlertTemp {
+			notifyEvent(cfg, "limit", fmt.Sprintf("资源占用接近限额：RSS=%d 临时目录=%d", m.RSSBytes, m.TempBytes))
+		}
+		return nil
+	}
 
 	restartCount := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			cfg.logf("lqs daemon: 收到退出信号，停止守护")
+			notifyEvent(cfg, "stopped", "守护停止，引擎随主进程退出")
 			return nil
 		}
 
 		if restartCount > 0 {
 			cfg.logf("lqs daemon: 第 %d 次重启，等待 %v", restartCount, retryDelay)
+			notifyEvent(cfg, "restart", fmt.Sprintf("第 %d 次重启", restartCount))
 			select {
 			case <-ctx.Done():
 				return nil
@@ -101,6 +133,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cmd, err := startQuack(ctx, eng, token, port)
 		if err != nil {
 			cfg.logf("lqs daemon: 启动失败: %v", err)
+			notifyEvent(cfg, "failed", "引擎启动失败: "+err.Error())
 			restartCount++
 			notifyRestart(cfg, restartCount, err.Error())
 			continue
@@ -109,6 +142,7 @@ func Run(ctx context.Context, cfg Config) error {
 		// 等待就绪
 		if err := waitReady(ctx, port, token, readyTimeout); err != nil {
 			cfg.logf("lqs daemon: 就绪超时，终止进程: %v", err)
+			notifyEvent(cfg, "failed", "就绪超时: "+err.Error())
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			restartCount++
@@ -117,30 +151,35 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 
 		cfg.logf("lqs daemon: Quack 服务就绪 :%d", port)
+		notifyEvent(cfg, "ready", fmt.Sprintf("Quack 服务就绪 :%d", port))
 		restartCount = 0
 		if cfg.OnPort != nil {
-			cfg.OnPort(port)
+			cfg.OnPort(port, cmd.Process.Pid)
 		}
 
 		// 等待进程退出、上下文取消或周期探活失败（进程存活但服务失活也要重启）。
 		exitErr, healthErr, stopped := supervise(ctx, cmd, healthPeriod, func(probeCtx context.Context) error {
-			return probeQuack(probeCtx, port, token)
+			return probe(probeCtx, cmd.Process.Pid)
 		})
 		if stopped {
 			cfg.logf("lqs daemon: 上下文取消，进程已退出")
+			notifyEvent(cfg, "stopped", "守护停止，引擎随主进程退出")
 			return nil
 		}
 		if healthErr != nil {
 			cfg.logf("lqs daemon: 周期探活失败，终止进程并重启: %v", healthErr)
+			notifyEvent(cfg, "probe_failed", "探活失败: "+healthErr.Error())
 			restartCount++
 			notifyRestart(cfg, restartCount, healthErr.Error())
 			continue
 		}
 		if exitErr != nil {
 			cfg.logf("lqs daemon: 进程异常退出: %v", exitErr)
+			notifyEvent(cfg, "exited", "进程异常退出: "+exitErr.Error())
 			notifyRestart(cfg, restartCount+1, exitErr.Error())
 		} else {
 			cfg.logf("lqs daemon: 进程退出（exit 0）")
+			notifyEvent(cfg, "exited", "进程退出（exit 0）")
 			notifyRestart(cfg, restartCount+1, "进程退出（exit 0）")
 		}
 		restartCount++
@@ -182,6 +221,13 @@ func supervise(ctx context.Context, cmd *exec.Cmd, period time.Duration, probe h
 func notifyRestart(cfg Config, restarts int, lastErr string) {
 	if cfg.OnRestart != nil {
 		cfg.OnRestart(restarts, lastErr)
+	}
+}
+
+// notifyEvent 上报守护事件（可选），只用于状态页展示，不含 token。
+func notifyEvent(cfg Config, kind, message string) {
+	if cfg.OnEvent != nil {
+		cfg.OnEvent(kind, message)
 	}
 }
 
@@ -242,13 +288,20 @@ func startQuack(ctx context.Context, eng *Engine, token string, port int) (*exec
 	return cmd, nil
 }
 
-// buildQuackArgs 构造 DuckDB CLI 的启动参数。
-// -cmd 设置扩展目录、加载 quack/excel、用 quack_serve 显式绑定 127.0.0.1:port。
+// buildQuackArgs 是引擎启动设置的唯一集中点（契约 7.2.1）。
+// DuckDB 以 quack 扩展提供 Quack 服务，所有客户端共享同一个 CLI 进程里的同一个实例，
+// 因此这些 GLOBAL 设置只需在 -cmd 串里、quack_serve 之前设一次，对服务全程生效。
 // 用 quack_serve 函数而非 -serve 参数，是因为后者默认绑定 localhost（IPv6 ::1），
 // 在仅 IPv4 的环境下客户端无法连接；显式指定 127.0.0.1 确保 IPv4 可用。
-// allow_other_hostname 允许绑定非 localhost 地址（契约要求只监听回环）。
 func buildQuackArgs(eng *Engine, token string, port int) []string {
-	var cmdParts []string
+	_, _, threads := DefaultLimits()
+	cmdParts := []string{
+		fmt.Sprintf("SET memory_limit='%s'", defaultMemoryLimit),
+		fmt.Sprintf("SET max_temp_directory_size='%s'", defaultMaxTempDirSize),
+		fmt.Sprintf("SET threads=%d", threads),
+		"SET preserve_insertion_order=false",
+		fmt.Sprintf("SET max_execution_time=%d", defaultMaxExecTimeMS),
+	}
 	if eng.ExtDir != "" {
 		cmdParts = append(cmdParts, fmt.Sprintf("SET extension_directory='%s'", eng.ExtDir))
 	}
@@ -257,11 +310,7 @@ func buildQuackArgs(eng *Engine, token string, port int) []string {
 		"LOAD excel",
 		fmt.Sprintf("CALL quack_serve('quack:127.0.0.1:%d', token => '%s', allow_other_hostname => true)", port, token),
 	)
-	cmdSQL := strings.Join(cmdParts, "; ") + ";"
-
-	return []string{
-		"-cmd", cmdSQL,
-	}
+	return []string{"-cmd", strings.Join(cmdParts, "; ") + ";"}
 }
 
 // probeQuack 用 Quack 客户端执行一次 SELECT 1 探活。
