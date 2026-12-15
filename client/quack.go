@@ -36,8 +36,8 @@ func (c *QuackClient) Query(ctx context.Context, req WorkerQueryRequest) (*Worke
 	if err != nil {
 		return nil, &WorkerError{Status: 400, Code: 1, Message: err.Error()}
 	}
-	if !sqlguard.IsReadOnlySQL(req.SQL) {
-		return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 含被禁止的写操作或文件读取函数"}
+	if !sqlguard.IsReadOnlySQLWithRoots(req.SQL, c.AllowedFileRoots) {
+		return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 含被禁止的写操作或越出允许根目录的文件读取"}
 	}
 
 	timeout := c.Timeout

@@ -49,10 +49,10 @@ Web 控制台是同一 module 里的可安装应用：浏览器表单配置 Quac
 ## 3. QuackClient 行为
 
 - `URI` 只放行 `localhost` / `127.0.0.1` / `::1`（`validateQuackURI`），避免 SSRF 与 token 外发到任意主机。
-- SQL 先经 `internal/sqlguard` 校验（纯 Go 守卫，禁写操作与 `read_*` 文件读取函数）；不通过则返回 `WorkerError{Status:400}`。
+- SQL 先经 `internal/sqlguard` 校验（纯 Go 守卫，禁写操作；文件读取函数仅当字面量路径落在 `AllowedFileRoots` 内时放行）；不通过则返回 `WorkerError{Status:400}`。
 - 每次查询新建 ADBC database/connection/statement；附件先注册成临时表或视图，再执行查询。
 - 结果按 `max_rows` 截断，`truncated=true` 标记；列来自 Arrow schema，值适配成 Go 原生类型。
-- `AllowedFileRoots` 限制附件路径必须位于允许根目录内，防止读取任意本地文件。
+- `AllowedFileRoots` 限制附件路径与 SQL 正文文件读取函数的字面量路径必须位于允许根目录内，防止读取任意本地文件；未配置允许根时文件读取函数一律拒绝（fail-closed）。
 
 ### 附件类型（Quack 路线）
 
@@ -61,12 +61,12 @@ Web 控制台是同一 module 里的可安装应用：浏览器表单配置 Quac
 | `xlsx` / `excel` | `CREATE OR REPLACE TEMP TABLE <alias> AS SELECT * FROM read_xlsx(<path>, sheet=..., range=..., header=<bool>, stop_at_empty=false)` | `excel` |
 | `parquet` | `read_parquet(<path>)` | 无（内建） |
 
-文件路径只能由 `attachments` 声明；SQL 正文里的 `read_xlsx(...)` / `read_parquet(...)` 等文件读取函数由守卫拒绝。跨源附件（mysql/postgres/mssql/odbc）不属于 Quack 客户端契约。
+文件路径两种写法等价可选：① `attachments` 声明后查临时表别名；② SQL 正文直接写 `read_xlsx(<路径>, ...)` / `read_parquet(<路径>)` 等原生函数，字面量路径（调用内第一个字符串实参）须落在 `AllowedFileRoots` 内，越根、`..` 穿越、相对路径一律拒绝。宿主可在调用前把部署根占位符（如 `${data.root}`）替换为真实物理路径，守卫只认替换后的字面量。跨源附件（mysql/postgres/mssql/odbc）不属于 Quack 客户端契约。
 
 ## 4. SQL 守卫（信任模型）
 
 - 调用方默认是可信的数据开发角色。SQL 正文允许 `SELECT` / `WITH` / `LOAD` / `ATTACH` / `DETACH` 及多语句组合。
-- 禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；SQL 正文里的 `read_*` 文件读取函数一律拒绝，路径只能由附件声明。
+- 禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；`read_*` 文件读取函数仅当字面量路径落在 `AllowedFileRoots` 内时放行（`IsReadOnlySQLWithRoots`），未配置允许根时一律拒绝。
 - 数据源凭据不得明文写在 SQL 正文里，避免进入 AI 上下文、prompt 与日志。
 - `client` 侧的 `validateQuackURI` 只放行本机地址，避免 token 外发。
 
