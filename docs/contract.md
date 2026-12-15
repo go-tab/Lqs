@@ -113,21 +113,22 @@ Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:90
 2. `PATH` 中可执行的 `duckdb`；
 3. 随包内置的 `bin/duckdb/v<version>/<platform>/duckdb`。
 
-musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <duckdb> -cmd "..."` 启动，其中 `-cmd` 包含 `CALL quack_serve('quack:127.0.0.1:9495', token => '<token>', allow_other_hostname => true)`；不带加载器则要求目标机已装 musl libc，否则启动失败并如实报错。
+musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <duckdb> -cmd "..."` 启动，其中 `-cmd` 包含 `CALL quack_serve('quack:127.0.0.1:<port>', token => '<token>', allow_other_hostname => true)`；`<port>` 为实际监听端口（见 7.3）。不带加载器则要求目标机已装 musl libc，否则启动失败并如实报错。
 
 `LQS_LIB_DIR` 非空且目录存在时，守护须把该目录加入 musl 加载器的库搜索路径；`LQS_ODBC_CONF` 非空且文件存在时写入 `ODBCINSTINI`。两者只作用于分析引擎进程，不得影响宿主主进程。
 
 ### 7.3 启用与认证
 
 - 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。
-- 服务**只监听回环地址** `127.0.0.1`，端口固定 `9495`；守护通过 `quack_serve('quack:127.0.0.1:9495', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。
+- 服务**只监听回环地址** `127.0.0.1`，起始端口 `9495`，被占用时自动递增（上限起始端口 +100）；守护通过 `quack_serve('quack:127.0.0.1:<port>', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。宿主不得假定端口恒为 9495：实际端口由 `engine.Start` 的 `Options.OnReady` 回调 uri 或 `Handle.URI()` / `Status().Port` 给出。
 - token 优先取 `LQS_QUACK_TOKEN`，为空时使用内置默认 token（开箱即用，保证 go-table1 等宿主可免手动配置连接）；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。token 管理与多 token/RBAC 属未来能力（见第 9 节）。
 - 扩展目录固定指向包内 `extensions/duckdb`，运行时不联网安装；运行时库目录指向 `lqs.env` 声明的 `LQS_LIB_DIR`，ODBC 注册指向 `LQS_ODBC_CONF`。
-- 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:9495` 访问；URI 只允许本机。
+- 就绪后守护按固定周期（默认 5s）用 `client.QuackClient` 执行 `SELECT 1` 探活；探活失败视为失活，终止引擎进程并进入重启流程，重启次数与最近错误可通过 `Status().Restarts` / `Status().LastError` 观察。周期探活属守护内部行为，不构成公开 exports。
+- 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:<port>` 访问；URI 只允许本机。
 
 ### 7.4 变更顺序
 
-包结构、`lqs.env` 字段、引擎优先级与启用条件都属契约；变更先改本文件、随 Lqs 发版，宿主再升级消费。宿主不得依赖包内未在本节声明的路径或文件名。
+包结构、`lqs.env` 字段、引擎优先级、启用/认证条件与就绪后的周期探活行为都属契约；变更先改本文件、随 Lqs 发版，宿主再升级消费。宿主不得依赖包内未在本节声明的路径或文件名。
 
 `LQS_LIB_DIR` / `LQS_ODBC_CONF` 与 `lib/duckdb/...` / `etc/odbcinst.ini` / `licenses/` 属向后兼容追加：不含这些内容的旧包仍可被新宿主消费；删除或改义已有字段须升大版本。
 
@@ -138,7 +139,7 @@ musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <d
 初期阶段**不发布** DuckDB 平台资产；需要时由本地 `make cli-bundle PLATFORM=<platform>` 构建，或由宿主发行包按第 7 节约定携带。后续补发时遵守：
 
 - 资产名沿用 `duckdb-cli-v<version>-<platform>.tar.gz`；Lqs 版本由 Release tag 标识，DuckDB 版本由资产名与 `lqs.env` 标识。
-- 同一个 Lqs Release tag 下可挂多个平台资产，每个资产内只含对应平台的 `lqs.env`、CLI、扩展与许可证。连续构建多个平台时 `dist/lqs.env` 会被重写，但各 tarball 是当场生成的，内容仍与各自平台一致。
+- 同一个 Lqs Release tag 下可挂多个平台资产，每个资产内只含对应平台的 `lqs.env`、CLI、扩展与许可证。`lib/duckdb/v<version>/<platform>/`、`etc/odbcinst.ini` 与专有 ODBC 驱动许可证只出现在 musl 平台资产中，不得混入非 musl 平台资产；`licenses/THIRD_PARTY_NOTICES.txt` 等通用声明所有平台均需随包。连续构建多个平台时 `dist/lqs.env` 会被重写，但各 tarball 是当场生成的，内容仍与各自平台一致。
 - GitHub 限制：单个 Release 资产必须小于 2 GiB，单个 Release 最多 1000 个资产，总大小不受限制；建议同时上传 `SHA256SUMS`。
 - 发布前必须核对第三方许可证：DuckDB 核心/CLI 为 MIT，需随包保留版权与许可声明；musl 平台包含 Microsoft ODBC Driver 18 专有二进制及 EULA，未确认再分发条款前不得公开发布该资产。首批可只发布 `osx_arm64` / `linux_amd64` / `linux_arm64` 等非 musl 平台。
 - 平台包是否发布、何时发布不属于运行契约；宿主不得因缺少某个 Release 资产而改变行为，仍按 7.2 的引擎选择优先级处理。
@@ -241,7 +242,7 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 - **HTTP API**：被宿主（如 go-table1）通过发布版本消费。
 - **Web 管理台**：独立的前端项目（当前 `web/`），用于调试开发与权限管理。
 
-当前阶段（v0.2.x）的目标是**先跑通**：Web 能调试、go-table1 能通过发现列表免手动 token 连接。RBAC 等能力待核心链路稳定后再设计落地。
+当前阶段（v0.3.x）的目标是**先跑通**：Web 能调试、宿主能通过发布版本消费 `client` 与 `engine`。RBAC 等能力待核心链路稳定后再设计落地。
 
 ## 10. 公开引擎包（engine）
 
@@ -273,7 +274,7 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 - 引擎解析沿用第 7.2 节优先级：`LQS_DUCKDB_BIN` → `PATH` 中的 `duckdb` → 随包引擎。命中前两项时**不解压**任何 tarball。
 - 前两项未命中时，在 `BundleDirs` 中按第 11 节规则发现并解压 tarball，再按第 7 节解析 `lqs.env` 得到引擎。
 - **未发现任何可用引擎（含不支持的平台）时返回 `(nil, nil)`**，不视为错误；宿主据此跳过分析能力，其余行为不变。
-- 启动成功后守护 goroutine 持续运行：进程异常退出自动重启，就绪探测失败终止并重试；ctx 取消时停止引擎并退出。
+- 启动成功后守护 goroutine 持续运行：进程异常退出自动重启，就绪探测失败终止并重试；就绪后按 7.3 节周期探活，失活同样终止并重启；ctx 取消时停止引擎并退出。
 - 引擎只监听 `127.0.0.1`，认证与扩展约束沿用第 7.3 节。
 
 ### 10.4 Handle 与 Status

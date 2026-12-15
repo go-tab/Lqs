@@ -2,10 +2,13 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseEnvFile(t *testing.T) {
@@ -176,5 +179,55 @@ func TestBuildQuackArgsNoExtDir(t *testing.T) {
 	joined := strings.Join(args, " ")
 	if strings.Contains(joined, "SET extension_directory") {
 		t.Errorf("should not set extension_directory when ExtDir is empty: %s", joined)
+	}
+}
+
+func TestSuperviseProcessExit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, healthErr, stopped := supervise(ctx, cmd, time.Hour, func(context.Context) error { return nil })
+	if stopped || healthErr != nil {
+		t.Fatalf("stopped=%v healthErr=%v, want process exit", stopped, healthErr)
+	}
+}
+
+func TestSuperviseContextCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, "sleep", "30")
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	_, healthErr, stopped := supervise(ctx, cmd, time.Hour, func(context.Context) error { return nil })
+	if !stopped || healthErr != nil {
+		t.Fatalf("stopped=%v healthErr=%v, want clean stop on ctx cancel", stopped, healthErr)
+	}
+}
+
+func TestSuperviseProbeFailureKillsProcess(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	want := errors.New("quack 服务失活")
+	_, healthErr, stopped := supervise(ctx, cmd, 10*time.Millisecond, func(context.Context) error { return want })
+	if stopped {
+		t.Fatal("stopped=true, want probe failure")
+	}
+	if !errors.Is(healthErr, want) {
+		t.Fatalf("healthErr=%v, want %v", healthErr, want)
+	}
+	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("进程应在探活失败后被终止")
 	}
 }

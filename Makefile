@@ -107,13 +107,18 @@ cli-bundle: fetch-cli fetch-cli-extensions
 	mkdir -p $(dir $(CLI_BUNDLE))
 	@loader=""; if [ -n "$(LOADER_FILE)" ] && [ -f "$(CLI_ROOT)/$(LOADER_FILE)" ]; then loader="bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)/$(LOADER_FILE)"; fi; \
 	 lib_dir=""; if [ -d "$(DIST_ROOT)/lib/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)" ]; then lib_dir="lib/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)"; fi; \
-	 odbc_conf=""; if [ -f "$(DIST_ROOT)/etc/odbcinst.ini" ]; then odbc_conf="etc/odbcinst.ini"; fi; \
+	 odbc_conf=""; if [ -n "$(LOADER_FILE)" ] && [ -f "$(DIST_ROOT)/etc/odbcinst.ini" ]; then odbc_conf="etc/odbcinst.ini"; fi; \
 	 printf 'LQS_PLATFORM=%s\nLQS_DUCKDB_VERSION=%s\nLQS_CLI=%s\nLQS_EXT_DIR=%s\nLQS_LOADER=%s\nLQS_LIB_DIR=%s\nLQS_ODBC_CONF=%s\n' \
 	   '$(PLATFORM)' '$(DUCKDB_VERSION_DIR)' \
 	   'bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)/duckdb' \
 	   'extensions/duckdb' "$$loader" "$$lib_dir" "$$odbc_conf" > $(DIST_ROOT)/lqs.env
 	@assets="lqs.env bin/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM) extensions/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)"; \
-	 for extra in lib etc licenses; do if [ -d "$(DIST_ROOT)/$$extra" ]; then assets="$$assets $$extra"; fi; done; \
+	 if [ -f "$(DIST_ROOT)/licenses/THIRD_PARTY_NOTICES.txt" ]; then assets="$$assets licenses/THIRD_PARTY_NOTICES.txt"; fi; \
+	 case "$(PLATFORM)" in *musl) \
+	   if [ -d "$(DIST_ROOT)/lib/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)" ]; then assets="$$assets lib/duckdb/$(DUCKDB_VERSION_DIR)/$(PLATFORM)"; fi; \
+	   if [ -f "$(DIST_ROOT)/etc/odbcinst.ini" ]; then assets="$$assets etc/odbcinst.ini"; fi; \
+	   if [ -f "$(DIST_ROOT)/licenses/msodbcsql18-LICENSE.txt" ]; then assets="$$assets licenses/msodbcsql18-LICENSE.txt"; fi; \
+	 ;; esac; \
 	 tar -czf $(CLI_BUNDLE) -C $(DIST_ROOT) $$assets
 	@echo "platform bundle: $(CLI_BUNDLE)"
 

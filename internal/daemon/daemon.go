@@ -122,11 +122,19 @@ func Run(ctx context.Context, cfg Config) error {
 			cfg.OnPort(port)
 		}
 
-		// 等待进程退出（异常退出会走到这里）
-		exitErr := cmd.Wait()
-		if ctx.Err() != nil {
+		// 等待进程退出、上下文取消或周期探活失败（进程存活但服务失活也要重启）。
+		exitErr, healthErr, stopped := supervise(ctx, cmd, healthPeriod, func(probeCtx context.Context) error {
+			return probeQuack(probeCtx, port, token)
+		})
+		if stopped {
 			cfg.logf("lqs daemon: 上下文取消，进程已退出")
 			return nil
+		}
+		if healthErr != nil {
+			cfg.logf("lqs daemon: 周期探活失败，终止进程并重启: %v", healthErr)
+			restartCount++
+			notifyRestart(cfg, restartCount, healthErr.Error())
+			continue
 		}
 		if exitErr != nil {
 			cfg.logf("lqs daemon: 进程异常退出: %v", exitErr)
@@ -136,6 +144,37 @@ func Run(ctx context.Context, cfg Config) error {
 			notifyRestart(cfg, restartCount+1, "进程退出（exit 0）")
 		}
 		restartCount++
+	}
+}
+
+// healthProbe 是一次服务探活；返回非 nil 表示服务失活。
+type healthProbe func(ctx context.Context) error
+
+// supervise 在进程退出、ctx 取消或周期探活失败时返回。探活失败会先终止进程再返回，
+// 交由 Run 的重启流程拉起，避免进程存活但 Quack 服务不可用的僵死状态。
+func supervise(ctx context.Context, cmd *exec.Cmd, period time.Duration, probe healthProbe) (exitErr, healthErr error, stopped bool) {
+	exitCh := make(chan error, 1)
+	go func() { exitCh <- cmd.Wait() }()
+
+	ticker := time.NewTicker(period)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			_ = cmd.Process.Kill()
+			<-exitCh
+			return nil, nil, true
+		case err := <-exitCh:
+			return err, nil, false
+		case <-ticker.C:
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			err := probe(probeCtx)
+			cancel()
+			if err != nil {
+				_ = cmd.Process.Kill()
+				return <-exitCh, err, false
+			}
+		}
 	}
 }
 
@@ -225,13 +264,19 @@ func buildQuackArgs(eng *Engine, token string, port int) []string {
 	}
 }
 
-// waitReady 反复尝试连接 Quack 服务并执行 SELECT 1，直到成功或超时。
-func waitReady(ctx context.Context, port int, token string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
+// probeQuack 用 Quack 客户端执行一次 SELECT 1 探活。
+func probeQuack(ctx context.Context, port int, token string) error {
 	worker := &client.QuackClient{
 		URI:   fmt.Sprintf("quack://127.0.0.1:%d", port),
 		Token: token,
 	}
+	_, err := worker.Query(ctx, client.WorkerQueryRequest{SQL: "SELECT 1"})
+	return err
+}
+
+// waitReady 反复尝试连接 Quack 服务并执行 SELECT 1，直到成功或超时。
+func waitReady(ctx context.Context, port int, token string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
 	for {
 		if time.Now().After(deadline) {
 			return fmt.Errorf("等待 Quack 服务就绪超时（%v）", timeout)
@@ -240,7 +285,7 @@ func waitReady(ctx context.Context, port int, token string, timeout time.Duratio
 			return ctx.Err()
 		}
 		queryCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_, err := worker.Query(queryCtx, client.WorkerQueryRequest{SQL: "SELECT 1"})
+		err := probeQuack(queryCtx, port, token)
 		cancel()
 		if err == nil {
 			return nil

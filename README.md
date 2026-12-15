@@ -73,7 +73,7 @@ make serve-cli                                # 以 quack://localhost:9494 启�
 
 ```bash
 lqs serve                                     # 打开 http://127.0.0.1:9080/lqs/
-# 或在仓库里：make web
+# 或在仓库里：make serve
 ```
 
 页面里把 Quack 地址填 `quack://localhost:9494`，token 与 `make serve-cli` 的 `CLI_TOKEN` 一致，点「保存设置」后配置持久化到本机（用户配置目录，0600）；之后刷新页面或重启 `lqs` 无需重填，查询时自动使用已保存地址与 token。声明附件、写 SQL 即可看到表格结果；页面底部的「查询历史」会在每次查询后自动刷新，可回填 SQL、删除单条或清空全部。附件路径不入库，回填时需重新填写。
@@ -178,7 +178,7 @@ func main() {
 
 ## 平台产物与部署守护
 
-`make package:<platform>` 一条命令产出该平台完整包（官方 CLI + 离线扩展 + musl 加载器/运行时 + 自描述清单 `lqs.env`）；`make serve-cli` 以 Quack 服务方式启动并预置离线扩展。产物只落在本仓 `dist/`（被 `.gitignore` 忽略），不进版本库。
+`make package:<platform>` 一条命令产出该平台完整包（官方 CLI + 离线扩展 + musl 加载器/运行时 + 自描述清单 `lqs.env`）；`make serve-cli` 以 Quack 服务方式启动并预置离线扩展。产物只落在本仓 `dist/`（被 `.gitignore` 忽略），不进版本库。包按「一个平台一个 tarball」拆分：musl 运行时、ODBC 注册与专有驱动许可证只进 musl 包，通用第三方声明所有平台都带。
 
 ### `lqs daemon`：Quack 服务守护进程
 
@@ -194,8 +194,9 @@ LQS_ENV_FILE=dist/lqs.env lqs daemon
 
 - 引擎选择优先级：`LQS_DUCKDB_BIN` → `PATH` 中的 `duckdb` → `lqs.env` 内置 CLI
 - `lqs.env` 查找顺序：`LQS_ENV_FILE` 环境变量 → 可执行文件同目录 → 当前目录 → 当前目录的 `dist/`
-- 服务只监听回环地址 `127.0.0.1`，端口从 `9495` 起，被占用时自动递增
+- 服务只监听回环地址 `127.0.0.1`，端口从 `9495` 起，被占用时自动递增（宿主经 `engine.Start` 的 `OnReady` 拿实际端口，不要写死 9495）
 - 扩展目录指向包内 `extensions/duckdb`，运行时不联网安装
+- 就绪后每 5s 执行一次 `SELECT 1` 探活，进程活着但服务失活时终止并自动重启
 - 收到 `SIGINT`/`SIGTERM` 时优雅退出
 
 针对老旧 Linux，官方 release 提供 musl 平台 CLI；扩展仓库有对应 `linux_*_musl` 目录。`cmd/fetch-cli` 会自动从 Alpine 官方仓库提取 musl 加载器与 C++/运行时并随包，无需参数；只有用本地加载器覆盖时才设 `MUSL_LOADER`。详见 `docs/contract.md` 第 7 节。
