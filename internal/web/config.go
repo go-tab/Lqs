@@ -20,7 +20,7 @@ func DefaultConfig() Config {
 }
 
 // ConfigStore 以 0600 权限把配置写到用户配置目录（os.UserConfigDir/lqs/config.json）。
-// token 只保存在本地文件里，GET /api/config 不回显，避免浏览器与日志里出现明文。
+// token 只保存在本地文件里，GET /lqs/api/config 不回显，避免浏览器与日志里出现明文。
 type ConfigStore struct {
 	mu   sync.RWMutex
 	path string
@@ -120,7 +120,7 @@ func (s *ConfigStore) view() configView {
 	}
 }
 
-// configUpdate 是 POST /api/config 的请求体。token 为空表示保留已保存的 token；
+// configUpdate 是 POST /lqs/api/config 的请求体。token 为空表示保留已保存的 token；
 // 显式传 "__CLEAR__" 表示清除（不把明文 token 回显到前端也能做到删除）。
 type configUpdate struct {
 	URI              string   `json:"uri"`

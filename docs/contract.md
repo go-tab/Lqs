@@ -6,28 +6,31 @@
 > v2 收敛为单一路线：**纯 Go 的 QuackClient + 独立 DuckDB CLI 的 Quack 服务**。
 > 仓库不含内嵌 DuckDB 引擎，整体 `CGO_ENABLED=0` 可编译。
 
-## 1. 一个 module，两种用法
+## 1. 一个 module，三种用法
 
 `github.com/go-tab/lqs` 是**一个 Go module**：`go get` 拉的是整个模块（含 `client/`、`cmd/lqs/`、`internal/`），不存在「只装内核」的独立发布包。Go 的发布单元是 module，依赖粒度才是 package。
 
 | 用法 | 入口 | 说明 |
 | --- | --- | --- |
 | 作为库 import（内核） | `go get github.com/go-tab/lqs@<版本>` 后 `import ".../client"` | 纯 Go、`CGO_ENABLED=0`；只链接用到的包，不会把 Web 模块编进宿主 |
+| 作为内嵌引擎库 import | 同上，`import ".../engine"` | 宿主主进程调用 `engine.Start` 即获得「发现平台包 → 解压 → 启动 → 守护」全套能力，见第 10、11 节 |
 | 作为应用 install | `go install github.com/go-tab/lqs/cmd/lqs@<版本>` 后运行 `lqs serve` / `lqs query` / `lqs version` | 得到带 Web 控制台与 CLI 的单个二进制；Web 只监听 `127.0.0.1:9080`，零 CGO |
 
 分析引擎是**独立的官方 DuckDB CLI 进程**（以 Quack 服务方式启动），宿主进程不链接 `libduckdb`、不需要 CGO 工具链。`client.QuackClient` 经 ADBC 协议访问该进程，只允许本机地址。
 
-Web 控制台是同一 module 里的可安装应用：浏览器表单配置 Quack 地址/token/文件根目录、声明附件、提交 SQL，`POST /api/query` 经 `internal/service`（统一查询服务）调用 `client.Worker` 引擎适配器执行，并把 `WorkerQueryResult` 回给前端表格。CLI 的 `lqs query` 走同一服务层；更换引擎只替换 `WorkerFactory`，Web 与 CLI 不受影响。`internal/service` 属内部实现，不是公开契约。配置持久化在 Web 壳层（用户配置目录 `os.UserConfigDir()/lqs/config.json`，权限 0600，`LQS_CONFIG` 可覆盖）；`GET /api/config` 不回显 token 明文，查询请求留空地址/token 时回退到已保存配置。Web 服务只允许本机访问。它不改变 `client` 包的库契约。
+Web 控制台是同一 module 里的可安装应用：浏览器表单配置 Quack 地址/token/文件根目录、声明附件、提交 SQL，`POST /lqs/api/query` 经 `internal/service`（统一查询服务）调用 `client.Worker` 引擎适配器执行，并把 `WorkerQueryResult` 回给前端表格。CLI 的 `lqs query` 走同一服务层；更换引擎只替换 `WorkerFactory`，Web 与 CLI 不受影响。`internal/service` 属内部实现，不是公开契约。配置持久化在 Web 壳层（用户配置目录 `os.UserConfigDir()/lqs/config.json`，权限 0600，`LQS_CONFIG` 可覆盖）；`GET /lqs/api/config` 不回显 token 明文，查询请求留空地址/token 时回退到已保存配置。Web 服务只允许本机访问。它不改变 `client` 包的库契约。
+
+Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:9080/lqs/#query`），与同一主机/同一反代入口上的其他项目共存；项目内导航用 hash（`#discover` / `#query` / `#config`），服务器不需要为前端路由配置 SPA history fallback。前端资源路径与 API 路径都带该前缀，后端只注册 `/lqs/` 下的路由，不再占用根路径。
 
 ### Web 壳层本地 API（应用内部，不属于 `client` 公开契约）
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
-| `GET` / `POST` | `/api/config` | 读取/更新本机配置；GET 不回显 token，POST 用 `__CLEAR__` 清除 token |
-| `POST` | `/api/query` | 执行一条只读查询；成功与失败都会写入历史 |
-| `GET` | `/api/history?limit=50` | 按时间倒序读取历史；`limit` 默认 50、上限 500 |
-| `DELETE` | `/api/history/<id>` | 删除单条历史 |
-| `DELETE` | `/api/history` | 清空全部历史 |
+| `GET` / `POST` | `/lqs/api/config` | 读取/更新本机配置；GET 不回显 token，POST 用 `__CLEAR__` 清除 token |
+| `POST` | `/lqs/api/query` | 执行一条只读查询；成功与失败都会写入历史 |
+| `GET` | `/lqs/api/history?limit=50` | 按时间倒序读取历史；`limit` 默认 50、上限 500 |
+| `DELETE` | `/lqs/api/history/<id>` | 删除单条历史 |
+| `DELETE` | `/lqs/api/history` | 清空全部历史 |
 
 `lqs serve` 启动时自动用纯 Go SQLite（`modernc.org/sqlite`，零 CGO）创建 `os.UserConfigDir()/lqs/history.sqlite3`，权限 0600，可用 `LQS_HISTORY_DB` 覆盖；只保留最近 500 条。每条历史包含 `id` / `created_at` / `sql` / `ok` / `row_count` / `truncated` / `duration_ms` / `error` / `attachments`（仅 alias/type）。token、附件 path/sheet/range/header、允许根目录与数据源凭据不得入库；已知敏感串会从入库的 SQL 与错误文本中替换为 `[已脱敏]`。这些 API 仅供内嵌单页调试使用，宿主不得依赖它们作为业务接口。
 
@@ -193,7 +196,7 @@ Lqs 提供本机 DuckDB Quack 服务器的自动发现能力，供宿主在「�
 
 ### 8.3 HTTP 端点
 
-`GET /api/discover` 查询参数（全部可选）：
+`GET /lqs/api/discover` 查询参数（全部可选）：
 
 | 参数 | 说明 |
 | --- | --- |
@@ -239,3 +242,71 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 - **Web 管理台**：独立的前端项目（当前 `web/`），用于调试开发与权限管理。
 
 当前阶段（v0.2.x）的目标是**先跑通**：Web 能调试、go-table1 能通过发现列表免手动 token 连接。RBAC 等能力待核心链路稳定后再设计落地。
+
+## 10. 公开引擎包（engine）
+
+`github.com/go-tab/lqs/engine` 是面向宿主的内嵌引擎门面：把「发现平台包 tarball → 运行时解压 → 选择引擎 → 启动 Quack 服务 → 守护与状态维护」收敛为一次 `Start` 调用。宿主只 `go get` 本模块并 import 该包即可，不需要自行解压、拉起或看管引擎进程。包整体纯 Go、`CGO_ENABLED=0` 可编译；内部复用 `internal/daemon`，后者仍非公开契约。
+
+### 10.1 公开 exports
+
+| 符号 | 用途 |
+| --- | --- |
+| `Options` | 启动配置：`BundleDirs` / `ExtractDir` / `Token` / `Port` / `OnReady` / `Logger` |
+| `Start(ctx, Options) (*Handle, error)` | 解析并启动内嵌引擎，守护 goroutine 随 ctx 取消而停止 |
+| `Handle` | 运行句柄：`URI()` / `Token()` / `CLIPath()` / `Status()` |
+| `Status` | 状态快照：`State` / `Port` / `Restarts` / `LastError` |
+| `DefaultToken` | 内置默认 token 常量（`lqs-quack-token`） |
+
+### 10.2 Options 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `BundleDirs []string` | tarball 搜索目录（只扫顶层，不递归），如宿主发行根的 `analysis/`；为空时不做 tarball 发现 |
+| `ExtractDir string` | 解压根目录；为空时缺省为第一个搜索目录下的 `runtime/` |
+| `Token string` | Quack token；为空时依次回退环境变量 `LQS_QUACK_TOKEN`、`DefaultToken` |
+| `Port int` | 起始端口，默认 9495；被占用时自动递增（上限起始端口 +100） |
+| `OnReady func(uri, token string)` | 服务就绪后回调一次，uri 形如 `quack://127.0.0.1:<port>`，可直接用于配置 `client.QuackClient` |
+| `Logger *log.Logger` | 守护日志输出；为空时用标准 log |
+
+### 10.3 Start 行为
+
+- 引擎解析沿用第 7.2 节优先级：`LQS_DUCKDB_BIN` → `PATH` 中的 `duckdb` → 随包引擎。命中前两项时**不解压**任何 tarball。
+- 前两项未命中时，在 `BundleDirs` 中按第 11 节规则发现并解压 tarball，再按第 7 节解析 `lqs.env` 得到引擎。
+- **未发现任何可用引擎（含不支持的平台）时返回 `(nil, nil)`**，不视为错误；宿主据此跳过分析能力，其余行为不变。
+- 启动成功后守护 goroutine 持续运行：进程异常退出自动重启，就绪探测失败终止并重试；ctx 取消时停止引擎并退出。
+- 引擎只监听 `127.0.0.1`，认证与扩展约束沿用第 7.3 节。
+
+### 10.4 Handle 与 Status
+
+- `URI()`：就绪后返回 `quack://127.0.0.1:<实际端口>`，就绪前为空串。
+- `Token()`：实际生效的 token。宿主不得把 token 明文写入日志。
+- `CLIPath()`：实际使用的 DuckDB CLI 绝对路径（供宿主做发现去重等辅助用途）。
+- `Status()` 返回快照：`State` 取 `starting` / `running` / `restarting` / `stopped`；`Port` 为实际监听端口（就绪前为 0）；`Restarts` 为累计重启次数；`LastError` 为最近一次失败原因（可空）。
+
+### 10.5 平台边界
+
+引擎守护当前仅支持 **linux（含 musl）与 darwin**。windows 上 `Start` 直接返回 `(nil, nil)`，宿主主程序编译与运行不受影响；Windows 引擎守护待后续版本引入。其余 Unix 平台可编译，行为不在本契约承诺范围内。
+
+## 11. 平台包运行时解压
+
+宿主发行包可以携带**未解压**的平台包 tarball，由 `engine.Start` 在运行时解压部署；包结构与 `lqs.env` 字段沿用第 7 节，不变。
+
+### 11.1 发现与选择
+
+- tarball 命名沿用 `duckdb-cli-v<version>-<platform>.tar.gz`；只扫描 `BundleDirs` 顶层符合该命名的文件，不递归。
+- 多 tarball 选择规则（`<arch>` 取运行时 GOARCH）：
+  - linux：优先 `linux_<arch>_musl`（自带加载器，glibc/musl 宿主均可运行），其次 `linux_<arch>`；
+  - darwin：取 `osx_<arch>`；
+  - 其余平台不匹配，跳过。
+- 同一平台命中多个版本时取最高版本。
+
+### 11.2 解压与幂等
+
+- 解压目标为 `<ExtractDir>/v<version>-<platform>/`。
+- 幂等：目标目录已有 `lqs.env` 且其 `LQS_DUCKDB_VERSION` 与 tarball 版本一致时直接复用，不重复解压；不一致时先解压到同级临时目录，再替换目标目录。
+- 解压守卫：拒绝绝对路径与 `..` 穿越（tar-slip），只接受目录与普通文件；解压后恢复 `lqs.env` 声明的 CLI 与加载器的可执行位。
+- 解压失败时清理临时目录并如实报错，不启动引擎；宿主主程序不受影响。
+
+### 11.3 变更顺序
+
+公开 exports、Options/Status 字段、发现与选择规则、解压目标布局均属契约；新增字段只能向后兼容追加，删除或改义须升大版本。宿主不得依赖 `internal/bundle`、`internal/daemon` 的内部实现。

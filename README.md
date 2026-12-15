@@ -1,7 +1,7 @@
 # Lqs
 
 > go-tab 产品线下的独立开源专项：**可安装的 DuckDB 查询应用 + 可 import 的纯 Go 内核**。
-> 一个 Go module（`github.com/go-tab/lqs`）：`go install .../cmd/lqs` 得到带 Web 控制台的二进制，`go get` 后 import `client` 得到内核；引擎始终在宿主进程之外。
+> 一个 Go module（`github.com/go-tab/lqs`）：`go install .../cmd/lqs` 得到带 Web 控制台的二进制，`go get` 后 import `client` 得到查询内核、import `engine` 得到内嵌引擎的解压部署与守护；引擎始终在宿主进程之外。
 
 模块路径：`github.com/go-tab/lqs` · 仓库：`github.com/go-tab/Lqs` · 许可证：GPL-3.0（与 go-tab 一致）
 
@@ -15,12 +15,13 @@
 
 **边界**：Lqs 不认识任何宿主的业务文件、发布状态或编辑器；只认「文件路径 + 附件声明 + 一条只读 SQL」。它不提供公网服务，客户端与引擎只允许本机地址。
 
-## 一个 module，两种用法
+## 一个 module，三种用法
 
 `github.com/go-tab/lqs` 是**一个 Go module**——`go get` 拉的是整个模块，不存在「只装内核」的独立包。Go 的发布单元是 module，依赖粒度才是 package。
 
-1. **作为库 import（内核）**：`go get github.com/go-tab/lqs@<版本>` 后 `import "github.com/go-tab/lqs/client"`。公开 `QuackClient`、`Worker` 接口、请求/响应类型、结果适配。纯 Go、`CGO_ENABLED=0`；宿主只会把实际 import 的包编进去，不含 Web 模块。
-2. **作为应用 install（带 Web）**：`go install github.com/go-tab/lqs/cmd/lqs@<版本>`，运行 `lqs serve` 后浏览器打开 `http://127.0.0.1:9080`，填 Quack 地址/token/文件根目录、声明 Excel/Parquet 附件、执行 SQL 并直接看结果表格。二进制含内嵌单页，零外部前端资源。
+1. **作为库 import（查询内核）**：`go get github.com/go-tab/lqs@<版本>` 后 `import "github.com/go-tab/lqs/client"`。公开 `QuackClient`、`Worker` 接口、请求/响应类型、结果适配。纯 Go、`CGO_ENABLED=0`；宿主只会把实际 import 的包编进去，不含 Web 模块。
+2. **作为内嵌引擎库 import**：同上，`import "github.com/go-tab/lqs/engine"`。宿主主进程调一次 `engine.Start` 即获得「发现平台包 tarball → 运行时解压 → 启动 Quack 服务 → 守护与状态维护」全套能力，见下文「内嵌引擎库」。
+3. **作为应用 install（带 Web）**：`go install github.com/go-tab/lqs/cmd/lqs@<版本>`，运行 `lqs serve` 后浏览器打开 `http://127.0.0.1:9080/lqs/`，填 Quack 地址/token/文件根目录、声明 Excel/Parquet 附件、执行 SQL 并直接看结果表格。二进制含内嵌单页，零外部前端资源。
 
 三种使用方式（库 / CLI / Web）共用 `internal/service` 查询服务与 `client.Worker` 引擎抽象，不是三套实现：
 
@@ -28,11 +29,11 @@
 lqs serve                       # Web 控制台（省略子命令同此）
 lqs query -f query.sql          # CLI 执行 SQL，配置取 Web 已保存值
 lqs query -sql "SELECT 1"
-lqs daemon                      # 启动 DuckDB Quack 守护进程（监听 127.0.0.1:9494）
+lqs daemon                      # 启动 DuckDB Quack 守护进程（监听 127.0.0.1:9495 起）
 lqs version
 ```
 
-Web 控制台是同一 module 里的应用入口，不是新的分析引擎：页面提交经 `internal/service` 再交给 `client.QuackClient`。CLI 的 `query` 子命令走同一服务，配置复用 Web 已保存的值。**配置持久化在 Web 壳层**：`os.UserConfigDir()/lqs/config.json`（权限 0600，可用 `LQS_CONFIG` 覆盖），`GET /api/config` 不回显 token 明文，查询留空地址/token 时自动用已保存值。**查询历史自动持久化**：`lqs serve` 启动时用纯 Go SQLite 建 `os.UserConfigDir()/lqs/history.sqlite3`（权限 0600，可用 `LQS_HISTORY_DB` 覆盖），页面可查看/回填/删除历史；只记录 SQL、执行摘要与附件 alias/type，不保存 token、附件路径或凭据。Web 服务只监听回环地址。
+Web 控制台是同一 module 里的应用入口，不是新的分析引擎：页面提交经 `internal/service` 再交给 `client.QuackClient`。CLI 的 `query` 子命令走同一服务，配置复用 Web 已保存的值。**配置持久化在 Web 壳层**：`os.UserConfigDir()/lqs/config.json`（权限 0600，可用 `LQS_CONFIG` 覆盖），`GET /lqs/api/config` 不回显 token 明文，查询留空地址/token 时自动用已保存值。**查询历史自动持久化**：`lqs serve` 启动时用纯 Go SQLite 建 `os.UserConfigDir()/lqs/history.sqlite3`（权限 0600，可用 `LQS_HISTORY_DB` 覆盖），页面可查看/回填/删除历史；只记录 SQL、执行摘要与附件 alias/type，不保存 token、附件路径或凭据。Web 服务只监听回环地址。
 
 契约变更先在 `docs/contract.md` 定稿并发版，再被宿主升级消费。
 
@@ -41,9 +42,11 @@ Web 控制台是同一 module 里的应用入口，不是新的分析引擎：�
 | 路径 | 作用 |
 | --- | --- |
 | `client/` | 公开 exports：纯 Go Quack 客户端、`Worker` 接口、`WorkerQueryResult` 适配 |
+| `engine/` | 公开 exports：内嵌引擎门面，tarball 发现/解压/启动/守护一次 `Start` 搞定 |
 | `cmd/lqs/` | 可安装应用入口：`go install` 后运行，含 `serve`/`query`/`daemon`/`version` 子命令 |
-| `internal/web/` | Web 壳层：内嵌单页、配置持久化（0600）、查询历史 SQLite、`/api/config`、`/api/query` 与 `/api/history` |
-| `internal/daemon/` | Quack 守护进程：引擎解析、进程启动、健康检查、自动重启 |
+| `internal/web/` | Web 壳层：内嵌单页、配置持久化（0600）、查询历史 SQLite、`/lqs/api/config`、`/lqs/api/query` 与 `/lqs/api/history` |
+| `internal/daemon/` | Quack 守护进程：引擎解析、进程启动、就绪探测、自动重启 |
+| `internal/bundle/` | 平台包 tarball 的发现、平台选择与幂等解压（tar-slip 守卫） |
 | `internal/sqlguard/` | 纯 Go 只读 SQL 守卫，客户端侧直接调用 |
 | `cmd/fetch-cli/` | 下载官方 DuckDB CLI 预编译产物及 musl 加载器/运行时（纯 Go） |
 | `cmd/fetch-extensions/` | 按版本/平台预置离线扩展（纯 Go，版本由参数传入） |
@@ -69,7 +72,7 @@ make serve-cli                                # 以 quack://localhost:9494 启�
 再启动 Web 控制台（另一个终端）：
 
 ```bash
-lqs serve                                     # 打开 http://127.0.0.1:9080
+lqs serve                                     # 打开 http://127.0.0.1:9080/lqs/
 # 或在仓库里：make web
 ```
 
@@ -120,11 +123,57 @@ func main() {
 }
 ```
 
+## 内嵌引擎库（engine）
+
+宿主发行包只需携带未解压的平台包 tarball（`make package:<platform>` 产物），主进程启动时调一次 `engine.Start`，解压、部署、启动、守护全部由 Lqs 负责：
+
+```go
+import (
+    "context"
+    "log"
+
+    "github.com/go-tab/lqs/client"
+    "github.com/go-tab/lqs/engine"
+)
+
+func main() {
+    ctx, cancel := context.WithCancel(context.Background())
+    defer cancel()
+
+    h, err := engine.Start(ctx, engine.Options{
+        BundleDirs: []string{"analysis"},        // 发行包里的 tarball 目录
+        ExtractDir: "analysis/runtime",          // 解压目标，幂等复用
+        OnReady: func(uri, token string) {
+            log.Printf("分析引擎已就绪: %s", uri) // token 不要写进日志
+        },
+    })
+    if err != nil {
+        log.Printf("分析引擎启动失败（不影响主流程）: %v", err)
+    }
+    if h == nil {
+        // 未随包提供引擎（含 Windows 平台），跳过分析能力即可
+        return
+    }
+
+    // 就绪后用句柄里的连接信息查询
+    worker := &client.QuackClient{URI: h.URI(), Token: h.Token()}
+    _, _ = worker.Query(ctx, client.WorkerQueryRequest{SQL: "SELECT 1"})
+    // ctx 取消时引擎随之停止；异常退出会自动重启，h.Status() 可查状态
+}
+```
+
+- 引擎解析优先级不变：`LQS_DUCKDB_BIN` → `PATH` 中的 `duckdb` → 随包引擎；命中前两项时不解压。
+- Linux 优先选 `linux_<arch>_musl` 包（自带加载器，glibc/musl 宿主都能跑），macOS 选 `osx_<arch>`。
+- 解压幂等：同版本已就位时直接复用；拒绝绝对路径与 `..` 穿越的包条目。
+- 引擎守护当前支持 Linux（含 musl）与 macOS；Windows 上 `Start` 返回未启用，主程序不受影响。
+
+详见 `docs/contract.md` 第 10、11 节。
+
 ## 附件与只读守卫
 
 - `xlsx` / `excel`：DuckDB `excel` 扩展的 `read_xlsx`，可声明 `sheet` / `range` / `header`；服务端显式写出 `header` 与 `stop_at_empty = false`。
 - `parquet`：内建 `read_parquet`，不需要扩展。
-- SQL 正文里写 `read_xlsx(...)` / `read_parquet(...)` / `ATTACH` 等文件读取语句由 `internal/sqlguard` 拒绝；路径只能由 `attachments` 声明，并受 `AllowedFileRoots` 限制。
+- SQL 正文里写 `read_xlsx(...)` / `read_parquet(...)` 等文件读取函数，仅当字面量路径落在 `AllowedFileRoots` 内时放行；越根、`..` 穿越、相对路径一律拒绝，未配置允许根时 fail-closed。
 - 跨源附件（mysql/postgres/mssql/odbc）不属于 Quack 客户端契约，详见 `docs/contract.md`。
 
 ## 平台产物与部署守护
@@ -133,19 +182,19 @@ func main() {
 
 ### `lqs daemon`：Quack 服务守护进程
 
-`lqs daemon` 启动官方 DuckDB CLI 并以 Quack 协议监听 `127.0.0.1:9494`，进程异常退出时自动重启：
+`lqs daemon` 启动官方 DuckDB CLI 并以 Quack 协议监听 `127.0.0.1:9495`（被占用时自动递增），进程异常退出时自动重启：
 
 ```bash
-# 必须提供 token，为空时 fail-closed
+# token 优先取 LQS_QUACK_TOKEN，为空时用内置默认 token（开箱即用）
 LQS_QUACK_TOKEN=my-secret-token lqs daemon
 
 # 引擎解析优先级：LQS_DUCKDB_BIN → PATH duckdb → lqs.env 内置 CLI
-LQS_ENV_FILE=dist/lqs.env LQS_QUACK_TOKEN=my-secret-token lqs daemon
+LQS_ENV_FILE=dist/lqs.env lqs daemon
 ```
 
 - 引擎选择优先级：`LQS_DUCKDB_BIN` → `PATH` 中的 `duckdb` → `lqs.env` 内置 CLI
-- `lqs.env` 查找顺序：`LQS_ENV_FILE` 环境变量 → 可执行文件同目录 → 当前目录
-- 服务只监听回环地址 `127.0.0.1`，端口固定 `9494`
+- `lqs.env` 查找顺序：`LQS_ENV_FILE` 环境变量 → 可执行文件同目录 → 当前目录 → 当前目录的 `dist/`
+- 服务只监听回环地址 `127.0.0.1`，端口从 `9495` 起，被占用时自动递增
 - 扩展目录指向包内 `extensions/duckdb`，运行时不联网安装
 - 收到 `SIGINT`/`SIGTERM` 时优雅退出
 
@@ -156,7 +205,7 @@ LQS_ENV_FILE=dist/lqs.env LQS_QUACK_TOKEN=my-secret-token lqs daemon
 扫描端口与路径，发现已运行或可启动的 DuckDB Quack 服务，输出 JSON 列表：
 
 ```bash
-# 扫描 9494（默认）与当前目录下的 lqs.env
+# 扫描 9495/9494（默认）与当前目录下的 lqs.env
 lqs discover
 
 # 自定义端口范围、扫描路径，并带 token 探测版本
@@ -164,7 +213,7 @@ lqs discover --port-range 9490-9500 --scan-paths /opt/lqs,. --token my-secret-to
 ```
 
 发现结果分两类：
-- **running**：端口扫描命中、正在运行的 Quack 服务，返回 `uri`（如 `quack://127.0.0.1:9494`）；提供有效 token 时额外返回版本号
+- **running**：端口扫描命中、正在运行的 Quack 服务，返回 `uri`（如 `quack://127.0.0.1:9495`）；提供有效 token 时额外返回版本号
 - **potential**：路径扫描找到的 `lqs.env`，可由 `lqs daemon` 启动的潜在引擎，返回 CLI 路径、平台、DuckDB 版本等
 
 宿主可直接用返回的 `uri` 填充连接配置，无需用户手填。详见 `docs/contract.md` 第 8 节。
@@ -174,14 +223,14 @@ lqs discover --port-range 9490-9500 --scan-paths /opt/lqs,. --token my-secret-to
 `lqs serve` 启动的 Web 控制台由独立前端项目 `web/`（Vite + React + TypeScript）构建，构建产物内嵌进 Go 二进制，一个文件即用。
 
 三个页面（左侧菜单 + 右侧内容布局）：
-- **服务器发现**：调用 `GET /api/discover`，列表展示运行中/可启动的服务器，点击自动填入连接
+- **服务器发现**：调用 `GET /lqs/api/discover`，列表展示运行中/可启动的服务器，点击自动填入连接
 - **查询控制台**：手动或自动填入 URI + token，执行只读 SQL，表格展示结果
 - **连接配置**：持久化 URI、token、文件根目录、最大行数、超时
 
 ### 快速开始
 
 ```bash
-make dev          # 前端：Vite HMR(15183)，/api 代理到 9080
+make dev          # 前端：Vite HMR(15183，/lqs/ 前缀)，/lqs/api 代理到 9080
 make serve        # 单二进制模式：构建前端内嵌后启动 lqs serve
 make build        # 产出 dist/lqs 二进制（含内嵌前端）
 ```

@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-tab/lqs/client"
@@ -24,14 +23,16 @@ const (
 
 // Config 是守护进程的运行配置。
 type Config struct {
-	Token        string         // Quack 认证 token；为空时使用默认 token（内嵌服务免手动配置）
-	Port         int            // Quack 监听端口，默认 9495；被占用时自动递增
-	PortMax      int            // 自动递增的端口上限，默认 9595
-	ReadyTimeout time.Duration  // 启动后等待就绪的超时
-	RetryDelay   time.Duration  // 进程退出后重启前的等待
-	HealthPeriod time.Duration  // 就绪后健康检查周期
-	Engine       *Engine        // 已解析的引擎；为空时调用 ResolveEngine
-	OnPort       func(port int) // 实际监听端口确定后回调（启动成功时调用一次）
+	Token        string                             // Quack 认证 token；为空时使用默认 token（内嵌服务免手动配置）
+	Port         int                                // Quack 监听端口，默认 9495；被占用时自动递增
+	PortMax      int                                // 自动递增的端口上限，默认 9595
+	ReadyTimeout time.Duration                      // 启动后等待就绪的超时
+	RetryDelay   time.Duration                      // 进程退出后重启前的等待
+	HealthPeriod time.Duration                      // 就绪后健康检查周期
+	Engine       *Engine                            // 已解析的引擎；为空时调用 ResolveEngine
+	Logger       *log.Logger                        // 守护日志输出；为空时用标准 log
+	OnPort       func(port int)                     // 实际监听端口确定后回调（启动成功时调用一次）
+	OnRestart    func(restarts int, lastErr string) // 每次进入重启前回调（供宿主维护状态）
 }
 
 // Run 启动 Quack 服务并持续守护，直到 ctx 被取消。
@@ -79,17 +80,17 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("端口 %d-%d 均被占用: %w", startPort, portMax, err)
 	}
 
-	log.Printf("lqs daemon: 引擎=%s 平台=%s 版本=%s 端口=%d", eng.CLI, eng.Platform, eng.DuckDBVersion, port)
+	cfg.logf("lqs daemon: 引擎=%s 平台=%s 版本=%s 端口=%d", eng.CLI, eng.Platform, eng.DuckDBVersion, port)
 
 	restartCount := 0
 	for {
 		if err := ctx.Err(); err != nil {
-			log.Printf("lqs daemon: 收到退出信号，停止守护")
+			cfg.logf("lqs daemon: 收到退出信号，停止守护")
 			return nil
 		}
 
 		if restartCount > 0 {
-			log.Printf("lqs daemon: 第 %d 次重启，等待 %v", restartCount, retryDelay)
+			cfg.logf("lqs daemon: 第 %d 次重启，等待 %v", restartCount, retryDelay)
 			select {
 			case <-ctx.Done():
 				return nil
@@ -99,21 +100,23 @@ func Run(ctx context.Context, cfg Config) error {
 
 		cmd, err := startQuack(ctx, eng, token, port)
 		if err != nil {
-			log.Printf("lqs daemon: 启动失败: %v", err)
+			cfg.logf("lqs daemon: 启动失败: %v", err)
 			restartCount++
+			notifyRestart(cfg, restartCount, err.Error())
 			continue
 		}
 
 		// 等待就绪
 		if err := waitReady(ctx, port, token, readyTimeout); err != nil {
-			log.Printf("lqs daemon: 就绪超时，终止进程: %v", err)
+			cfg.logf("lqs daemon: 就绪超时，终止进程: %v", err)
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			restartCount++
+			notifyRestart(cfg, restartCount, err.Error())
 			continue
 		}
 
-		log.Printf("lqs daemon: Quack 服务就绪 :%d", port)
+		cfg.logf("lqs daemon: Quack 服务就绪 :%d", port)
 		restartCount = 0
 		if cfg.OnPort != nil {
 			cfg.OnPort(port)
@@ -122,16 +125,34 @@ func Run(ctx context.Context, cfg Config) error {
 		// 等待进程退出（异常退出会走到这里）
 		exitErr := cmd.Wait()
 		if ctx.Err() != nil {
-			log.Printf("lqs daemon: 上下文取消，进程已退出")
+			cfg.logf("lqs daemon: 上下文取消，进程已退出")
 			return nil
 		}
 		if exitErr != nil {
-			log.Printf("lqs daemon: 进程异常退出: %v", exitErr)
+			cfg.logf("lqs daemon: 进程异常退出: %v", exitErr)
+			notifyRestart(cfg, restartCount+1, exitErr.Error())
 		} else {
-			log.Printf("lqs daemon: 进程退出（exit 0）")
+			cfg.logf("lqs daemon: 进程退出（exit 0）")
+			notifyRestart(cfg, restartCount+1, "进程退出（exit 0）")
 		}
 		restartCount++
 	}
+}
+
+// notifyRestart 在重启前回调宿主（可选），供其维护状态快照。
+func notifyRestart(cfg Config, restarts int, lastErr string) {
+	if cfg.OnRestart != nil {
+		cfg.OnRestart(restarts, lastErr)
+	}
+}
+
+// logf 输出守护日志；未配置 Logger 时用标准 log。
+func (cfg Config) logf(format string, args ...interface{}) {
+	if cfg.Logger != nil {
+		cfg.Logger.Printf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 // startQuack 以 Quack 服务方式启动 DuckDB CLI。
@@ -167,8 +188,8 @@ func startQuack(ctx context.Context, eng *Engine, token string, port int) (*exec
 		cmd.Env = append(cmd.Env, "ODBCINSTINI="+eng.ODBCConf)
 	}
 
-	// 新进程组，便于整体终止
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// 新进程组，便于整体终止（平台相关，见 proc_unix.go / proc_windows.go）
+	setProcessGroup(cmd)
 
 	if err := cmd.Start(); err != nil {
 		_ = pr.Close()

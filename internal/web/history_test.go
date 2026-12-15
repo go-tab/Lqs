@@ -173,13 +173,13 @@ func TestQueryHistoryAPIRecordsAndRedacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	post := httptest.NewRecorder()
-	handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(payload)))
+	handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/lqs/api/query", bytes.NewReader(payload)))
 	if post.Code != http.StatusOK {
 		t.Fatalf("查询状态码 = %d，期望 200：%s", post.Code, post.Body.String())
 	}
 
 	get := httptest.NewRecorder()
-	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/history?limit=10", nil))
+	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/lqs/api/history?limit=10", nil))
 	if get.Code != http.StatusOK {
 		t.Fatalf("历史状态码 = %d，期望 200：%s", get.Code, get.Body.String())
 	}
@@ -223,13 +223,13 @@ func TestQueryHistoryAPIRecordsFailure(t *testing.T) {
 		}},
 	})
 	post := httptest.NewRecorder()
-	handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(payload)))
+	handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/lqs/api/query", bytes.NewReader(payload)))
 	if post.Code != http.StatusBadGateway {
 		t.Fatalf("失败查询状态码 = %d，期望 502：%s", post.Code, post.Body.String())
 	}
 
 	get := httptest.NewRecorder()
-	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/history", nil))
+	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/lqs/api/history", nil))
 	var list historyListResponse
 	if err := json.Unmarshal(get.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
@@ -261,12 +261,12 @@ func TestHistoryDeleteAndClearAPI(t *testing.T) {
 	handler := newHandler(newTestStore(t), service.New(nil), history, nil)
 
 	remove := httptest.NewRecorder()
-	handler.ServeHTTP(remove, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/api/history/%d", records[0].ID), nil))
+	handler.ServeHTTP(remove, httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/lqs/api/history/%d", records[0].ID), nil))
 	if remove.Code != http.StatusOK {
 		t.Fatalf("删除单条状态码 = %d：%s", remove.Code, remove.Body.String())
 	}
 	clear := httptest.NewRecorder()
-	handler.ServeHTTP(clear, httptest.NewRequest(http.MethodDelete, "/api/history", nil))
+	handler.ServeHTTP(clear, httptest.NewRequest(http.MethodDelete, "/lqs/api/history", nil))
 	if clear.Code != http.StatusOK {
 		t.Fatalf("清空状态码 = %d：%s", clear.Code, clear.Body.String())
 	}
@@ -280,7 +280,7 @@ func TestHistoryDeleteAndClearAPI(t *testing.T) {
 	}
 
 	badMethod := httptest.NewRecorder()
-	handler.ServeHTTP(badMethod, httptest.NewRequest(http.MethodPost, "/api/history", nil))
+	handler.ServeHTTP(badMethod, httptest.NewRequest(http.MethodPost, "/lqs/api/history", nil))
 	if badMethod.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("非法方法状态码 = %d，期望 405", badMethod.Code)
 	}

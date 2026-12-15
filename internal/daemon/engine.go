@@ -1,7 +1,7 @@
 // Package daemon 负责启动并守护独立的 DuckDB Quack 服务进程。
 //
 // 它实现 Lqs 契约第 7 节：按优先级选择引擎、以 Quack 服务方式启动、
-// 健康检查 9494、进程异常退出后自动重启。引擎始终运行在宿主进程之外，
+// 就绪探测 9495、进程异常退出后自动重启。引擎始终运行在宿主进程之外，
 // 宿主只通过 client.QuackClient 访问，不链接 libduckdb。
 package daemon
 

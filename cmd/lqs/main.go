@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"time"
 
 	"github.com/go-tab/lqs/client"
+	"github.com/go-tab/lqs/engine"
 	"github.com/go-tab/lqs/internal/daemon"
 	"github.com/go-tab/lqs/internal/discovery"
 	"github.com/go-tab/lqs/internal/service"
@@ -73,6 +75,15 @@ func usage() {
   lqs version                        打印版本`)
 }
 
+// serveBundleDirs 返回 serve 形态的 tarball 搜索目录：当前目录与可执行文件目录。
+func serveBundleDirs() []string {
+	dirs := []string{"."}
+	if exe, err := os.Executable(); err == nil {
+		dirs = append(dirs, filepath.Dir(exe))
+	}
+	return dirs
+}
+
 func runServe(args []string) {
 	flags := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := flags.String("addr", "127.0.0.1:9080", "Web 控制台监听地址（仅本机）")
@@ -98,36 +109,38 @@ func runServe(args []string) {
 		cancel()
 	}()
 
-	// 自动启动内置 DuckDB daemon（除非显式禁用）。
-	// 端口从 9495 开始，被占用时自动递增；实际端口通过 OnPort 回调写入 *embeddedPort。
-	embeddedPort := new(int) // 指针，daemon 就绪后实时更新
+	// 自动启动内置 DuckDB 引擎（除非显式禁用）：走公开的 engine 门面，
+	// 除已解压的 lqs.env 外，也支持随包 tarball 的运行时解压（契约第 10、11 节）。
+	// 端口从 9495 开始，被占用时自动递增；实际端口在就绪回调里写入 *embeddedPort。
+	embeddedPort := new(int) // 指针，引擎就绪后实时更新
 	embeddedToken := strings.TrimSpace(os.Getenv("LQS_QUACK_TOKEN"))
 	if embeddedToken == "" {
-		embeddedToken = "lqs-quack-token"
+		embeddedToken = engine.DefaultToken
 	}
-	// 预先解析引擎，拿到 CLI 路径传给 web handler，用于 discover 结果去重。
-	// 解析失败不影响启动（daemon 内部会再解析一次），只是去重失效。
 	var embeddedCLIPath string
-	if eng, err := daemon.ResolveEngine(); err == nil {
-		embeddedCLIPath = eng.CLI
-	} else {
-		log.Printf("lqs serve: 引擎预解析失败（daemon 启动时会再尝试）: %v", err)
-	}
 
 	if !*noDaemon {
-		go func() {
-			err := daemon.Run(ctx, daemon.Config{
-				Token: embeddedToken,
-				Port:  9495,
-				OnPort: func(port int) {
-					*embeddedPort = port
-					log.Printf("lqs serve: 内置 DuckDB 已就绪，端口 %d，token 自动管理", port)
-				},
-			})
-			if err != nil {
-				log.Printf("lqs serve: 内置 daemon 启动失败（不影响 Web 控制台）: %v", err)
-			}
-		}()
+		h, err := engine.Start(ctx, engine.Options{
+			BundleDirs: serveBundleDirs(),
+			Port:       9495,
+			OnReady: func(uri, token string) {
+				if _, portStr, splitErr := net.SplitHostPort(strings.TrimPrefix(uri, "quack://")); splitErr == nil {
+					if port, convErr := strconv.Atoi(portStr); convErr == nil {
+						*embeddedPort = port
+					}
+				}
+				log.Printf("lqs serve: 内置 DuckDB 已就绪，端口 %d，token 自动管理", *embeddedPort)
+			},
+		})
+		if err != nil {
+			log.Printf("lqs serve: 内置引擎启动失败（不影响 Web 控制台）: %v", err)
+		}
+		if h != nil {
+			embeddedCLIPath = h.CLIPath()
+			embeddedToken = h.Token()
+		} else if err == nil {
+			log.Printf("lqs serve: 未发现可用分析引擎，跳过内置 DuckDB")
+		}
 	}
 
 	// 构造带内置服务信息的 handler；embeddedPort 指针让 discover 实时读取实际端口
@@ -143,7 +156,7 @@ func runServe(args []string) {
 		Handler: handler,
 	}
 
-	fmt.Fprintf(os.Stderr, "Lqs Web 控制台：http://%s\n", *addr)
+	fmt.Fprintf(os.Stderr, "Lqs Web 控制台：http://%s/lqs/\n", *addr)
 	if !*noDaemon {
 		fmt.Fprintf(os.Stderr, "内置 DuckDB：自动启动中（端口 9495 起，被占用时递增）\n")
 	}

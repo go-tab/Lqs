@@ -1,5 +1,5 @@
 # Air 配置：Go 后端热重载。
-# 前端改动请另开终端运行 `make dev`（Vite 15183，/api 代理到 9080）。
+# 前端改动请另开终端运行 `make dev`（Vite 15183，/lqs/ 前缀，/lqs/api 代理到 9080）。
 # 若需在 9080 看到最新前端，先 `make web-build` 再保存任意 .go 文件触发重启。
 
 root = "."

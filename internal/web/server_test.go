@@ -18,13 +18,13 @@ func useTempHistory(t *testing.T) {
 func TestIndexPage(t *testing.T) {
 	useTempHistory(t)
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request := httptest.NewRequest(http.MethodGet, "/lqs/", nil)
 	Handler().ServeHTTP(recorder, request)
 
 	// 未用 embed_frontend 标签时返回 503 构建提示；用了标签时返回 200 SPA。
 	// 两种情况页面都应包含 "Lqs" 标识。
 	if recorder.Code != http.StatusOK && recorder.Code != http.StatusServiceUnavailable {
-		t.Fatalf("GET / 状态码 = %d，期望 200 或 503", recorder.Code)
+		t.Fatalf("GET /lqs/ 状态码 = %d，期望 200 或 503", recorder.Code)
 	}
 	body := recorder.Body.String()
 	if !strings.Contains(body, "Lqs") {
@@ -37,13 +37,13 @@ func TestQueryRejectsGetAndEmptySQL(t *testing.T) {
 	handler := Handler()
 
 	get := httptest.NewRecorder()
-	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/query", nil))
+	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/lqs/api/query", nil))
 	if get.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET /api/query 状态码 = %d，期望 405", get.Code)
+		t.Fatalf("GET /lqs/api/query 状态码 = %d，期望 405", get.Code)
 	}
 
 	post := httptest.NewRecorder()
-	handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/api/query", strings.NewReader(`{"sql":"  "}`)))
+	handler.ServeHTTP(post, httptest.NewRequest(http.MethodPost, "/lqs/api/query", strings.NewReader(`{"sql":"  "}`)))
 	if post.Code != http.StatusBadRequest {
 		t.Fatalf("空 SQL 状态码 = %d，期望 400", post.Code)
 	}
@@ -59,7 +59,7 @@ func TestQueryRejectsRemoteQuackURI(t *testing.T) {
 		t.Fatal(err)
 	}
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(payload))
+	request := httptest.NewRequest(http.MethodPost, "/lqs/api/query", bytes.NewReader(payload))
 	Handler().ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusBadRequest {

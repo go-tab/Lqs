@@ -31,13 +31,13 @@ func TestConfigSaveAndTokenNotExposed(t *testing.T) {
 	}
 	body, _ := json.Marshal(update)
 	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body)))
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/lqs/api/config", bytes.NewReader(body)))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("保存配置状态码 = %d，期望 200：%s", recorder.Code, recorder.Body.String())
 	}
 
 	get := httptest.NewRecorder()
-	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/config", nil))
+	handler.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/lqs/api/config", nil))
 	var view configView
 	if err := json.Unmarshal(get.Body.Bytes(), &view); err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestConfigSaveAndTokenNotExposed(t *testing.T) {
 		t.Fatal("应标记 token 已保存")
 	}
 	if strings.Contains(get.Body.String(), "secret-token") {
-		t.Fatal("GET /api/config 不得回显 token 明文")
+		t.Fatal("GET /lqs/api/config 不得回显 token 明文")
 	}
 	if view.URI != update.URI || view.MaxRows != 123 || view.TimeoutMS != 456 {
 		t.Fatalf("回读配置不符：%+v", view)
@@ -89,7 +89,7 @@ func TestQueryFallsBackToSavedConfig(t *testing.T) {
 
 	payload, _ := json.Marshal(queryRequest{SQL: "SELECT 1"}) // 不传 uri/token
 	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/query", bytes.NewReader(payload)))
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/lqs/api/query", bytes.NewReader(payload)))
 
 	if recorder.Code != http.StatusBadRequest {
 		t.Fatalf("查询状态码 = %d，期望 400（使用已保存的远端地址被拒）：%s", recorder.Code, recorder.Body.String())

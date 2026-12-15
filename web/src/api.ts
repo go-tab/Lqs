@@ -1,6 +1,7 @@
 import type { ConfigView, DiscoveredServer, WorkerQueryResult } from './types'
 
-const API = '/api'
+// 跟随 Vite base（/lqs/），保证生产与开发态路径一致。
+const API = `${import.meta.env.BASE_URL}api`.replace(/\/$/, '')
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${API}${path}`, {

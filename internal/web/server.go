@@ -27,6 +27,10 @@ import (
 
 const maxRequestBody = 2 << 20 // 2 MiB，与查询请求体上限一致
 
+// webBasePath 是 Web 控制台在整个服务中的路径前缀。同一主机/反代入口上会挂多个
+// 项目，必须用前缀区分；项目内导航用 hash，服务器不需要 SPA history fallback。
+const webBasePath = "/lqs"
+
 // queryRequest 是浏览器提交的查询配置。字段直接映射 client.QuackClient 与 WorkerQueryRequest，
 // 让「设置 DuckDB（Quack）地址的地方」与查询输入在同一个页面完成。
 type queryRequest struct {
@@ -124,17 +128,17 @@ func (a *webApp) router() http.Handler {
 		a.query = service.New(nil)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", serveStatic)
-	mux.HandleFunc("/api/config", configHandler(a.config))
-	mux.HandleFunc("/api/query", a.queryHandler)
-	mux.HandleFunc("/api/discover", a.discoverHandler)
-	mux.HandleFunc("/api/history", a.historyHandler)
-	mux.HandleFunc("/api/history/", a.historyHandler)
+	mux.HandleFunc(webBasePath+"/", serveStatic)
+	mux.HandleFunc(webBasePath+"/api/config", configHandler(a.config))
+	mux.HandleFunc(webBasePath+"/api/query", a.queryHandler)
+	mux.HandleFunc(webBasePath+"/api/discover", a.discoverHandler)
+	mux.HandleFunc(webBasePath+"/api/history", a.historyHandler)
+	mux.HandleFunc(webBasePath+"/api/history/", a.historyHandler)
 	return mux
 }
 
-// serveStatic 托管内嵌的前端构建产物（React SPA）。
-// 静态资源走文件服务；非 /api 的未知路径回退到 index.html 以支持前端路由。
+// serveStatic 托管 /lqs/ 下内嵌的前端构建产物。
+// 前端用 hash 路由，服务器只需服务 index.html 与真实静态资源，不再做 SPA fallback。
 // 未用 embed_frontend 标签构建时，staticFiles 为空，返回构建提示。
 func serveStatic(w http.ResponseWriter, r *http.Request) {
 	distFS, _ := fs.Sub(staticFiles, "static/dist")
@@ -155,18 +159,21 @@ cd .. &amp;&amp; CGO_ENABLED=0 go build -tags embed_frontend ./cmd/lqs</pre>
 		return
 	}
 
-	// 命中静态文件直接服务，否则回退到 index.html（SPA 路由）
-	path := strings.TrimPrefix(r.URL.Path, "/")
-	if path != "" && path != "index.html" {
-		if _, err := fs.Stat(distFS, path); err == nil {
-			http.FileServer(http.FS(distFS)).ServeHTTP(w, r)
-			return
-		}
+	// /lqs/ 与 /lqs/index.html 返回入口页。
+	rel := strings.TrimPrefix(r.URL.Path, webBasePath+"/")
+	if rel == "" || rel == "/" || rel == "index.html" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(indexContent)
+		return
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(indexContent)
+	// 只服务真实存在的静态资源；未知路径返回 404，不再回退 index.html。
+	if _, err := fs.Stat(distFS, rel); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.StripPrefix(webBasePath+"/", http.FileServer(http.FS(distFS))).ServeHTTP(w, r)
 }
 
 // configHandler 读写壳层持久化配置：GET 不回显 token 明文，POST 可更新或清除。
@@ -433,7 +440,7 @@ func (a *webApp) historyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, historyListResponse{OK: true, Data: records})
 	case http.MethodDelete:
-		tail := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/history"), "/")
+		tail := strings.Trim(strings.TrimPrefix(r.URL.Path, webBasePath+"/api/history"), "/")
 		if tail == "" {
 			if err := a.history.Clear(r.Context()); err != nil {
 				writeError(w, http.StatusInternalServerError, "清空查询历史失败: "+err.Error())
