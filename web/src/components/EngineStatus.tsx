@@ -76,6 +76,8 @@ export default function EngineStatus() {
               <Field k="进程 RSS" v={bytes(s.rss_bytes)} />
               <Field k="引擎内内存" v={bytes(s.engine_memory_bytes)} />
               <Field k="临时目录占用" v={bytes(s.temp_bytes)} />
+              <Field k="活动连接" v={s.active_connections} />
+              <Field k="连接上限" v={s.max_connections} />
             </div>
           </div>
 

@@ -37,6 +37,8 @@ type Metrics struct {
 	MemoryLimit       string
 	MaxTempDirSize    string
 	Threads           int
+	ActiveConnections int64 // quack_server_list() 本端口的活动连接数（只读观测）
+	MaxConnections    int64 // quack_server_max_connections 实际生效值
 	At                time.Time
 }
 
@@ -78,6 +80,16 @@ func collectMetrics(ctx context.Context, port int, token string, pid int) (Metri
 		if n, err := strconv.Atoi(settings["threads"]); err == nil {
 			m.Threads = n
 		}
+		if n, err := strconv.ParseInt(settings["quack_server_max_connections"], 10, 64); err == nil {
+			m.MaxConnections = n
+		}
+	} else {
+		errs = append(errs, err.Error())
+	}
+	// Quack 无客户端连接池；只观察服务端会话数，不改变任何连接设置。
+	if v, err := queryScalar(ctx, port, token,
+		fmt.Sprintf("SELECT coalesce(sum(active_connections), 0) FROM quack_server_list() WHERE port = %d", port)); err == nil {
+		m.ActiveConnections = v
 	} else {
 		errs = append(errs, err.Error())
 	}
@@ -111,7 +123,7 @@ func queryScalar(ctx context.Context, port int, token, sql string) (int64, error
 
 func querySettings(ctx context.Context, port int, token string) (map[string]string, error) {
 	res, err := quackClient(port, token).Query(ctx, client.WorkerQueryRequest{
-		SQL:     "SELECT name, value FROM duckdb_settings() WHERE name IN ('memory_limit', 'max_temp_directory_size', 'threads')",
+		SQL:     "SELECT name, value FROM duckdb_settings() WHERE name IN ('memory_limit', 'max_temp_directory_size', 'threads', 'quack_server_max_connections')",
 		MaxRows: 10,
 	})
 	if err != nil {

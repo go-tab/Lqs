@@ -138,16 +138,26 @@ musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <d
 ### 7.3 启用与认证
 
 - 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。
-- 服务**只监听回环地址** `127.0.0.1`，起始端口 `9495`，被占用时自动递增（上限起始端口 +100）；守护通过 `quack_serve('quack:127.0.0.1:<port>', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。宿主不得假定端口恒为 9495：实际端口由 `engine.Start` 的 `Options.OnReady` 回调 uri 或 `Handle.URI()` / `Status().Port` 给出。
+- 服务**只监听回环地址** `127.0.0.1`，起始端口 `9495`，候选端口被普通 TCP 服务占用时自动递增（上限起始端口 +100）；守护通过 `quack_serve('quack:127.0.0.1:<port>', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。宿主不得假定端口恒为 9495：实际端口由 `engine.Start` 的 `Options.OnReady` 回调 uri 或 `Handle.URI()` / `Status().Port` 给出。递增不会越过一个已有的 Quack 服务，见 7.3.1。
 - token 优先取 `LQS_QUACK_TOKEN`，为空时使用内置默认 token（开箱即用，保证 go-table1 等宿主可免手动配置连接）；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。token 管理与多 token/RBAC 属未来能力（见第 9 节）。
 - 扩展目录固定指向包内 `extensions/duckdb`，运行时不联网安装；运行时库目录指向 `lqs.env` 声明的 `LQS_LIB_DIR`，ODBC 注册指向 `LQS_ODBC_CONF`。
-- 就绪后守护按固定周期（默认 5s）用 `client.QuackClient` 执行 `SELECT 1` 探活；探活失败视为失活，终止引擎进程并进入重启流程，重启次数与最近错误可通过 `Status().Restarts` / `Status().LastError` 观察。周期探活属守护内部行为，不构成公开 exports。
-- 同一周期采集只读运行指标：引擎内 `duckdb_memory()` / `duckdb_temporary_files()` 的合计字节数、`duckdb_settings()` 里的实际限额，以及进程 RSS 与临时目录占用；采样失败只记录、不影响探活与重启。快照与最近事件通过 `Status()` 只读暴露，不落盘、不提供控制端点。
-- 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:<port>` 访问；URI 只允许本机。
+- 就绪后守护按固定周期（默认 5s）用 `client.QuackClient` 执行 `SELECT 1` 探活；探活失败视为失活，按进程组终止引擎并进入重启流程，重启次数与最近错误可通过 `Status().Restarts` / `Status().LastError` 观察。周期探活属守护内部行为，不构成公开 exports。
+- 同一周期采集只读运行指标：引擎内 `duckdb_memory()` / `duckdb_temporary_files()` 的合计字节数、`duckdb_settings()` 里的实际限额、`quack_server_list()` / `quack_active_connections()` 的活动连接数，以及进程 RSS 与临时目录占用；采样失败只记录、不影响探活与重启。快照与最近事件通过 `Status()` 只读暴露，不落盘、不提供控制端点。
+- 宿主侧通过 `client.QuackClient` 用 `quack://127.0.0.1:<port>` 访问；URI 只允许本机。宿主必须消费 `OnReady` / `Handle.URI()` 给出的实际端口，不得写死 `9495`。
+
+### 7.3.1 单例、孤儿回收与进程组终止
+
+- 守护启动时先取**跨进程单例锁**（临时目录下的锁目录，内含属主 PID 与引擎运行状态）；属主进程仍存活时**直接拒绝启动**并如实报错，不递增端口、不拉起第二个引擎（事件 `instance_busy`）。同时只允许一个内嵌引擎守护，因而一个端口只对应一个由本守护管理的服务。锁与状态文件属内部实现，宿主不得依赖其路径或格式。
+- 属主已不在（主进程被强杀 / OOM）而锁仍在，视为非正常退出：读锁内记录的引擎 PID 与实际端口，用无需 token 的 `GET /` 自描述端点判断该端口是否仍是 Quack 服务。
+  - 命中本实例遗留（记录端口上有 Quack 服务且引擎进程仍在）：**按进程组终止**并等端口释放，回收锁后正常启动（事件 `orphan_reclaimed`）；
+  - 端口上是别的 Quack 服务，或无法确认归属：**拒绝启动**（事件 `foreign_service`），不终止任何一方、不换端口；
+  - 端口被非 Quack 的普通 TCP 服务占用：按 7.3 的递增规则找下一个可用端口。
+- 引擎进程自成进程组，终止一律对整个进程组发 `SIGKILL`；Linux 上另设 `Pdeathsig`，父进程被强杀时由内核终止引擎进程。`ctx` 取消、就绪超时、周期探活失败与进程异常退出都走同一终止路径，确保「僵死 / 无法连接」的引擎连同其子进程一起被回收。systemd 部署以显式声明的 `KillMode=control-group`（默认值）作部署级兜底。
+- **Quack 没有客户端连接池**：协议基于 HTTP，服务端有会话注册与租约（`quack_server_max_connections`、`quack_default_heartbeat_timeout`）、HTTP keep-alive（`quack_server_keep_alive_timeout`）；ADBC 客户端按会话心跳续租、关闭时发 `DisconnectMessage`，`http.Transport` 复用空闲连接。`client.QuackClient` 每次查询新建并关闭一个会话，不存在需要宿主治理的连接池；只读采样用 `quack_server_list()` 的 `active_connections` 观察活动连接数（`quack_active_connections()` 可核对明细），不改变任何服务端连接设置。
 
 ### 7.4 变更顺序
 
-包结构、`lqs.env` 字段、引擎优先级、启用/认证条件与就绪后的周期探活行为都属契约；变更先改本文件、随 Lqs 发版，宿主再升级消费。宿主不得依赖包内未在本节声明的路径或文件名。
+包结构、`lqs.env` 字段、引擎优先级、启用/认证条件、单例与端口归属（7.3.1）、进程组终止与就绪后的周期探活行为都属契约；变更先改本文件、随 Lqs 发版，宿主再升级消费。宿主不得依赖包内未在本节声明的路径或文件名。
 
 `LQS_LIB_DIR` / `LQS_ODBC_CONF` 与 `lib/duckdb/...` / `etc/odbcinst.ini` / `licenses/` 属向后兼容追加：不含这些内容的旧包仍可被新宿主消费；删除或改义已有字段须升大版本。
 
@@ -285,7 +295,7 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 | `BundleDirs []string` | tarball 搜索目录（只扫顶层，不递归），如宿主发行根的 `analysis/`；为空时不做 tarball 发现 |
 | `ExtractDir string` | 解压根目录；为空时缺省为第一个搜索目录下的 `runtime/` |
 | `Token string` | Quack token；为空时依次回退环境变量 `LQS_QUACK_TOKEN`、`DefaultToken` |
-| `Port int` | 起始端口，默认 9495；被占用时自动递增（上限起始端口 +100） |
+| `Port int` | 起始端口，默认 9495；被普通 TCP 服务占用时自动递增（上限起始端口 +100）；遇到已有 Quack 服务按 7.3.1 处理 |
 | `OnReady func(uri, token string)` | 服务就绪后回调一次，uri 形如 `quack://127.0.0.1:<port>`，可直接用于配置 `client.QuackClient` |
 | `Logger *log.Logger` | 守护日志输出；为空时用标准 log |
 
@@ -294,7 +304,9 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 - 引擎解析沿用第 7.2 节优先级：`LQS_DUCKDB_BIN` → `PATH` 中的 `duckdb` → 随包引擎。命中前两项时**不解压**任何 tarball。
 - 前两项未命中时，在 `BundleDirs` 中按第 11 节规则发现并解压 tarball，再按第 7 节解析 `lqs.env` 得到引擎。
 - **未发现任何可用引擎（含不支持的平台）时返回 `(nil, nil)`**，不视为错误；宿主据此跳过分析能力，其余行为不变。
-- 启动成功后守护 goroutine 持续运行：进程异常退出自动重启，就绪探测失败终止并重试；就绪后按 7.3 节周期探活，失活同样终止并重启；ctx 取消时停止引擎并退出。
+- 启动成功后守护 goroutine 持续运行：进程异常退出自动重启，就绪探测失败终止并重试；就绪后按 7.3 节周期探活，失活同样终止并重启；ctx 取消时停止引擎并退出。终止一律按 7.3.1 的进程组语义执行。
+- 单例锁、端口归属判定与本实例遗留回收沿用 7.3.1；已有别的 Quack 服务或别的守护实例时拒绝启动，`Start` 仍返回句柄，守护 goroutine 结束后 `Status().State` 为 `stopped`、`LastError` 与 `Events` 记录原因，宿主其余行为不变。
+- 就绪判定必须确认本守护刚拉起的引擎进程仍在，避免把同端口上的残留 Quack 服务误判为就绪。
 - 引擎只监听 `127.0.0.1`，认证与扩展约束沿用第 7.3 节。
 
 ### 10.4 Handle 与 Status
@@ -305,6 +317,7 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 - `Status()` 返回快照：`State` 取 `starting` / `running` / `restarting` / `stopped`；`Port` 为实际监听端口（就绪前为 0）；`Restarts` 为累计重启次数；`LastError` 为最近一次失败原因（可空）。以下均为**向后兼容追加**的只读字段，供状态页展示，宿主不得据此改写引擎行为：
   - 部署位置：`Platform` / `DuckDBVersion` / `CLIPath` / `EnvPath` / `ExtractDir` / `PID`；
   - 限额与资源：`MemoryLimit` / `MaxTempDirSize` / `Threads` / `RSSBytes` / `EngineMemoryBytes` / `TempBytes` / `LastSampleAt`；
+  - 连接只读观测（向后兼容追加）：`ActiveConnections`（本端口 `quack_server_list().active_connections`）/ `MaxConnections`（`quack_server_max_connections` 实际生效值）；未采样到时为 0；
   - `Events []EngineEvent`：最近守护事件（启动、就绪、探活失败、重启、停止），最多 20 条、只存内存；`At` 为 RFC3339 时间串，`Kind` 为事件类别，`Message` 为脱敏描述（不含 token）。
 
 ### 10.5 平台边界

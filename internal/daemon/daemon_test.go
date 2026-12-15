@@ -3,9 +3,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -249,6 +252,142 @@ func TestDefaultLimits(t *testing.T) {
 	}
 	if threads < 1 || threads > 4 {
 		t.Fatalf("threads = %d, want 1..4", threads)
+	}
+}
+
+// useTempInstanceLock 把单例锁换到测试临时目录，避免互相干扰与污染真实临时目录。
+func useTempInstanceLock(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "lock")
+	orig := instanceLockPath
+	instanceLockPath = func() string { return dir }
+	t.Cleanup(func() { instanceLockPath = orig })
+	return dir
+}
+
+func TestAcquireInstanceRejectsSecondDaemon(t *testing.T) {
+	useTempInstanceLock(t)
+	first, previous, err := acquireInstance()
+	if err != nil {
+		t.Fatalf("acquireInstance failed: %v", err)
+	}
+	if previous != nil {
+		t.Fatalf("previous = %+v, want nil on first acquire", previous)
+	}
+	defer first.release()
+
+	if _, _, err := acquireInstance(); err == nil || !strings.Contains(err.Error(), "拒绝启动第二个引擎") {
+		t.Fatalf("第二个守护应被拒绝，得到: %v", err)
+	}
+	first.release()
+	third, _, err := acquireInstance()
+	if err != nil {
+		t.Fatalf("释放后应可再次获取: %v", err)
+	}
+	third.release()
+}
+
+func TestAcquireInstanceReclaimsStaleState(t *testing.T) {
+	useTempInstanceLock(t)
+	stale := &instanceLock{dir: instanceLockPath()}
+	if err := os.MkdirAll(stale.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// 一个已不存在的属主与遗留引擎记录，模拟主进程被强杀。
+	if err := stale.save(instanceState{OwnerPID: 2147483647, EnginePID: 2147483646, Port: 9495, CLI: "/opt/duckdb"}); err != nil {
+		t.Fatal(err)
+	}
+	lock, previous, err := acquireInstance()
+	if err != nil {
+		t.Fatalf("acquireInstance failed: %v", err)
+	}
+	defer lock.release()
+	if previous == nil || previous.EnginePID != 2147483646 || previous.Port != 9495 {
+		t.Fatalf("previous = %+v, want 遗留引擎状态", previous)
+	}
+}
+
+func TestSelectPortSkipsPlainTCPService(t *testing.T) {
+	useTempInstanceLock(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	start := ln.Addr().(*net.TCPAddr).Port
+	// 普通 TCP 占用不视为 Quack 服务，应递增到下一个端口。
+	got, err := selectPort(context.Background(), Config{}, start, start+2, nil)
+	if err != nil {
+		t.Fatalf("selectPort failed: %v", err)
+	}
+	if got != start+1 {
+		t.Fatalf("port = %d, want %d", got, start+1)
+	}
+}
+
+func TestSelectPortRefusesForeignQuackService(t *testing.T) {
+	useTempInstanceLock(t)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("DuckDB Quack RPC endpoint"))
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	start := ln.Addr().(*net.TCPAddr).Port
+
+	var events []string
+	cfg := Config{OnEvent: func(kind, _ string) { events = append(events, kind) }}
+	_, err = selectPort(context.Background(), cfg, start, start+5, nil)
+	if err == nil || !strings.Contains(err.Error(), "拒绝启动第二个分析引擎") {
+		t.Fatalf("应拒绝启动，得到: %v", err)
+	}
+	if len(events) != 1 || events[0] != "foreign_service" {
+		t.Fatalf("events = %v, want [foreign_service]", events)
+	}
+}
+
+func TestIsQuackEndpoint(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if isQuackEndpoint(context.Background(), port) {
+		t.Fatal("普通 TCP 监听不应被识别为 Quack 服务")
+	}
+	_ = ln.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("DuckDB Quack RPC endpoint"))
+	})
+	quackLn, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(quackLn) }()
+	defer srv.Close()
+	if !isQuackEndpoint(context.Background(), port) {
+		t.Fatal("自描述端点应被识别为 Quack 服务")
+	}
+}
+
+func TestTerminateProcessKillsGroup(t *testing.T) {
+	cmd := exec.Command("sleep", "30")
+	setProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	terminateProcess(cmd)
+	_ = cmd.Wait()
+	if cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatal("进程组终止后进程应非正常退出")
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"net"
 	"os"
 	"os/exec"
 	"strings"
@@ -30,8 +29,8 @@ const (
 // Config 是守护进程的运行配置。
 type Config struct {
 	Token        string                             // Quack 认证 token；为空时使用默认 token（内嵌服务免手动配置）
-	Port         int                                // Quack 监听端口，默认 9495；被占用时自动递增
-	PortMax      int                                // 自动递增的端口上限，默认 9595
+	Port         int                                // Quack 起始监听端口，默认 9495；被普通 TCP 服务占用时递增
+	PortMax      int                                // 自动递增的端口上限，默认起始端口 +100
 	ReadyTimeout time.Duration                      // 启动后等待就绪的超时
 	RetryDelay   time.Duration                      // 进程退出后重启前的等待
 	HealthPeriod time.Duration                      // 就绪后健康检查周期
@@ -45,7 +44,8 @@ type Config struct {
 
 // Run 启动 Quack 服务并持续守护，直到 ctx 被取消。
 // token 为空时使用默认 token，保证内嵌服务开箱即用（后续版本将引入 token 管理与 RBAC）。
-// 端口被占用时从 Port 开始递增直到找到可用端口，实际端口通过 OnPort 回调通知。
+// 先取跨进程单例锁，再按契约 7.3.1 选端口；实际端口通过 OnPort 回调通知。
+// 一次 Run 只使用一个端口，重启复用同一端口，不会并排出第二个分析服务。
 func Run(ctx context.Context, cfg Config) error {
 	token := strings.TrimSpace(cfg.Token)
 	if token == "" {
@@ -60,6 +60,13 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		eng = resolved
 	}
+
+	lock, previous, err := acquireInstance()
+	if err != nil {
+		notifyEvent(cfg, "instance_busy", err.Error())
+		return err
+	}
+	defer lock.release()
 
 	startPort := cfg.Port
 	if startPort <= 0 {
@@ -82,10 +89,10 @@ func Run(ctx context.Context, cfg Config) error {
 		healthPeriod = defaultHealthPeriod
 	}
 
-	// 找一个可用端口：从 startPort 递增，跳过被占用的
-	port, err := findAvailablePort(startPort, portMax)
+	// 按契约 7.3.1 选端口：普通 TCP 占用递增，Quack 服务只认本实例遗留，其余拒绝。
+	port, err := selectPort(ctx, cfg, startPort, portMax, previous)
 	if err != nil {
-		return fmt.Errorf("端口 %d-%d 均被占用: %w", startPort, portMax, err)
+		return err
 	}
 
 	cfg.logf("lqs daemon: 引擎=%s 平台=%s 版本=%s 端口=%d 限额=%s/%s",
@@ -130,7 +137,7 @@ func Run(ctx context.Context, cfg Config) error {
 			}
 		}
 
-		cmd, err := startQuack(ctx, eng, token, port)
+		cmd, err := startQuack(eng, token, port)
 		if err != nil {
 			cfg.logf("lqs daemon: 启动失败: %v", err)
 			notifyEvent(cfg, "failed", "引擎启动失败: "+err.Error())
@@ -139,14 +146,32 @@ func Run(ctx context.Context, cfg Config) error {
 			continue
 		}
 
+		// 记录引擎 PID 与实际端口，主进程被强杀后用于识别并回收本实例遗留。
+		if err := lock.save(instanceState{
+			OwnerPID: os.Getpid(), EnginePID: cmd.Process.Pid, Port: port, CLI: eng.CLI,
+		}); err != nil {
+			cfg.logf("lqs daemon: 记录实例状态失败: %v", err)
+		}
+
 		// 等待就绪
 		if err := waitReady(ctx, port, token, readyTimeout); err != nil {
 			cfg.logf("lqs daemon: 就绪超时，终止进程: %v", err)
 			notifyEvent(cfg, "failed", "就绪超时: "+err.Error())
-			_ = cmd.Process.Kill()
+			terminateProcess(cmd)
 			_ = cmd.Wait()
 			restartCount++
 			notifyRestart(cfg, restartCount, err.Error())
+			continue
+		}
+
+		// 只认本守护刚拉起的进程；同端口上的残留服务就绪不算自己的就绪。
+		if !processAlive(cmd.Process.Pid) {
+			cfg.logf("lqs daemon: 引擎进程已退出，拒绝把同端口服务误判为就绪")
+			notifyEvent(cfg, "failed", "就绪探测命中了非本守护管理的服务")
+			terminateProcess(cmd)
+			_ = cmd.Wait()
+			restartCount++
+			notifyRestart(cfg, restartCount, "引擎进程已退出")
 			continue
 		}
 
@@ -200,7 +225,7 @@ func supervise(ctx context.Context, cmd *exec.Cmd, period time.Duration, probe h
 	for {
 		select {
 		case <-ctx.Done():
-			_ = cmd.Process.Kill()
+			terminateProcess(cmd)
 			<-exitCh
 			return nil, nil, true
 		case err := <-exitCh:
@@ -210,7 +235,7 @@ func supervise(ctx context.Context, cmd *exec.Cmd, period time.Duration, probe h
 			err := probe(probeCtx)
 			cancel()
 			if err != nil {
-				_ = cmd.Process.Kill()
+				terminateProcess(cmd)
 				return <-exitCh, err, false
 			}
 		}
@@ -242,15 +267,17 @@ func (cfg Config) logf(format string, args ...interface{}) {
 
 // startQuack 以 Quack 服务方式启动 DuckDB CLI。
 // musl 平台用加载器启动动态链接的 CLI；其余平台直接执行。
-func startQuack(ctx context.Context, eng *Engine, token string, port int) (*exec.Cmd, error) {
+// 不用 CommandContext：context 取消必须由 supervise 走进程组终止，
+// 否则 Go 内部只会 kill 单个 PID，可能留下子进程。
+func startQuack(eng *Engine, token string, port int) (*exec.Cmd, error) {
 	args := buildQuackArgs(eng, token, port)
 
 	var cmd *exec.Cmd
 	if eng.Loader != "" {
-		// musl 平台：ld-musl-<arch>.so.1 <duckdb> -cmd ... -serve ...
-		cmd = exec.CommandContext(ctx, eng.Loader, append([]string{eng.CLI}, args...)...)
+		// musl 平台：ld-musl-<arch>.so.1 <duckdb> -cmd ...
+		cmd = exec.Command(eng.Loader, append([]string{eng.CLI}, args...)...)
 	} else {
-		cmd = exec.CommandContext(ctx, eng.CLI, args...)
+		cmd = exec.Command(eng.CLI, args...)
 	}
 
 	// 保持 stdin 打开，避免 CLI 因 stdin EOF 退出。
@@ -281,10 +308,11 @@ func startQuack(ctx context.Context, eng *Engine, token string, port int) (*exec
 		_ = pw.Close()
 		return nil, err
 	}
-	// 子进程已拿到读端的副本，父进程关闭自己的读端避免泄漏；
-	// 写端 pw 保持打开，直到守护进程退出时由操作系统回收。
+	// 子进程已拿到读端的副本，父进程关闭自己的读端避免泄漏。
 	_ = pr.Close()
-	_ = pw // 保持引用，避免被编译器优化
+	// 把写端作为额外 FD 交给子进程并让 cmd 持有强引用：只写 `_ = pw` 不阻止
+	// GC 的 finalizer 关闭 FD，一旦写端关闭，CLI 的 stdin 收到 EOF 就会退出（exit 0）。
+	keepStdinOpen(cmd, pw)
 	return cmd, nil
 }
 
@@ -341,17 +369,4 @@ func waitReady(ctx context.Context, port int, token string, timeout time.Duratio
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
-}
-
-// findAvailablePort 从 start 开始递增，返回第一个未被占用的端口（不超过 max）。
-// 判定方式：尝试在 127.0.0.1 上监听该端口，能监听到即视为可用。
-func findAvailablePort(start, max int) (int, error) {
-	for p := start; p <= max; p++ {
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p))
-		if err == nil {
-			_ = ln.Close()
-			return p, nil
-		}
-	}
-	return 0, fmt.Errorf("无可用端口")
 }

@@ -65,5 +65,7 @@ export interface EngineStatus {
   engine_memory_bytes: number
   temp_bytes: number
   last_sample_at: string
+  active_connections: number
+  max_connections: number
   events: EngineEvent[]
 }

@@ -166,8 +166,10 @@ func main() {
 - Linux 优先选 `linux_<arch>_musl` 包（自带加载器，glibc/musl 宿主都能跑），macOS 选 `osx_<arch>`。
 - 解压幂等：同版本已就位时直接复用；拒绝绝对路径与 `..` 穿越的包条目。
 - 引擎守护当前支持 Linux（含 musl）与 macOS；Windows 上 `Start` 返回未启用，主程序不受影响。
+- **单例与端口归属**：同一主机同一用户只允许一个内嵌引擎守护（跨进程锁）。端口从 `9495` 起，被普通 TCP 服务占用才递增；遇到已有 Quack 服务时，只回收本实例上次非正常退出遗留的引擎，其余一律拒绝启动，不会并排出第二个分析服务。宿主必须消费 `OnReady` / `h.URI()` 的实际端口，不要写死 `9495`。
+- **进程组终止**：引擎自成进程组，取消、就绪超时、探活失败都整组终止；Linux 另设 `Pdeathsig`，主进程被强杀时由内核回收，systemd 部署用 `KillMode=control-group` 兜底。
 
-详见 `docs/contract.md` 第 10、11 节。
+详见 `docs/contract.md` 第 7.3.1、10、11 节。
 
 ## 附件与只读守卫
 
@@ -182,7 +184,7 @@ func main() {
 
 ### `lqs daemon`：Quack 服务守护进程
 
-`lqs daemon` 启动官方 DuckDB CLI 并以 Quack 协议监听 `127.0.0.1:9495`（被占用时自动递增），进程异常退出时自动重启：
+`lqs daemon` 启动官方 DuckDB CLI 并以 Quack 协议监听 `127.0.0.1:9495`（被普通 TCP 服务占用时自动递增），进程异常退出时自动重启：
 
 ```bash
 # token 优先取 LQS_QUACK_TOKEN，为空时用内置默认 token（开箱即用）
@@ -194,9 +196,11 @@ LQS_ENV_FILE=dist/lqs.env lqs daemon
 
 - 引擎选择优先级：`LQS_DUCKDB_BIN` → `PATH` 中的 `duckdb` → `lqs.env` 内置 CLI
 - `lqs.env` 查找顺序：`LQS_ENV_FILE` 环境变量 → 可执行文件同目录 → 当前目录 → 当前目录的 `dist/`
-- 服务只监听回环地址 `127.0.0.1`，端口从 `9495` 起，被占用时自动递增（宿主经 `engine.Start` 的 `OnReady` 拿实际端口，不要写死 9495）
+- 服务只监听回环地址 `127.0.0.1`，端口从 `9495` 起，被普通 TCP 服务占用才递增；宿主经 `engine.Start` 的 `OnReady` 拿实际端口，不要写死 9495
+- 跨进程单例锁保证同时只有一个内嵌引擎守护；遇到已有 Quack 服务时只回收本实例遗留（凭锁内记录的引擎 PID 与端口整组终止），其余拒绝启动并记 `foreign_service` 事件，不 kill 别人的服务、不换端口
 - 扩展目录指向包内 `extensions/duckdb`，运行时不联网安装
-- 就绪后每 5s 执行一次 `SELECT 1` 探活，进程活着但服务失活时终止并自动重启；同一周期采集内存/临时目录占用与最近守护事件，只进内存快照、不落盘
+- 就绪后每 5s 执行一次 `SELECT 1` 探活，进程活着但服务失活时按进程组终止并自动重启；同一周期采集内存/临时目录占用、活动连接数与最近守护事件，只进内存快照、不落盘
+- Quack 没有客户端连接池：服务端有会话租约（`quack_server_max_connections` / `quack_default_heartbeat_timeout`）与 HTTP keep-alive，ADBC 客户端心跳续租、关闭时断连；`client.QuackClient` 一查询一会话，无需宿主自建连接池
 - 资源限额默认定死在守护内部（契约 7.2.1）：`memory_limit=4GB`、`max_temp_directory_size=4GB`、`threads=min(CPU 核数, 4)`、`preserve_insertion_order=false`、`max_execution_time=600000` 毫秒；集中在 `-cmd` 启动串一处设置，GLOBAL 生效，宿主不提供配置项。进程级硬边界由部署侧 systemd 单元 `MemoryMax` 兜底
 - 收到 `SIGINT`/`SIGTERM` 时优雅退出
 

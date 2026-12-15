@@ -78,6 +78,8 @@ type Status struct {
 	EngineMemoryBytes int64         `json:"engine_memory_bytes"`
 	TempBytes         int64         `json:"temp_bytes"`
 	LastSampleAt      string        `json:"last_sample_at"`
+	ActiveConnections int64         `json:"active_connections"`
+	MaxConnections    int64         `json:"max_connections"`
 	Events            []EngineEvent `json:"events"`
 }
 
@@ -194,6 +196,8 @@ func Start(ctx context.Context, opts Options) (*Handle, error) {
 					s.MaxTempDirSize = m.MaxTempDirSize
 					s.Threads = m.Threads
 					s.LastSampleAt = m.At.Format(time.RFC3339)
+					s.ActiveConnections = m.ActiveConnections
+					s.MaxConnections = m.MaxConnections
 				})
 			},
 			OnEvent: func(kind, message string) {
