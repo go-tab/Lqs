@@ -35,6 +35,19 @@ Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:90
 
 `lqs serve` 启动时自动用纯 Go SQLite（`modernc.org/sqlite`，零 CGO）创建 `os.UserConfigDir()/lqs/history.sqlite3`，权限 0600，可用 `LQS_HISTORY_DB` 覆盖；只保留最近 500 条。每条历史包含 `id` / `created_at` / `sql` / `ok` / `row_count` / `truncated` / `duration_ms` / `error` / `attachments`（仅 alias/type）。token、附件 path/sheet/range/header、允许根目录与数据源凭据不得入库；已知敏感串会从入库的 SQL 与错误文本中替换为 `[已脱敏]`。这些 API 仅供内嵌单页调试使用，宿主不得依赖它们作为业务接口。`/lqs/api/engine/status` 只读、不含控制语义，宿主侧的状态真源始终是 `engine.Handle.Status()`（见 10.4）。
 
+### 1.1 应用形态与内嵌形态的自动启动差异（设计约定）
+
+「作为应用 install」与「作为内嵌引擎库 import」都会走同一个 `engine.Start`，但**默认是否自动启动按形态区别对待，这是设计约定，不是配置不一致**：
+
+| 形态 | 入口 | 默认行为 | 关闭方式 | 设计理由 |
+| --- | --- | --- | --- | --- |
+| 应用形态 | `lqs serve`（默认子命令）、`lqs daemon` | 自动启动内嵌 Quack 引擎 | `lqs serve -no-daemon`；`daemon` 子命令本身就是显式启动 | 这就是 Lqs 自己的产品形态：Web 控制台的发现、查询与引擎状态页都以「本机有一个由本进程管理的 Quack 服务」为前提，要求开箱即用；进程生命周期完全由该 CLI 承担，单例锁（7.3.1）保证不会重复拉起 |
+| 内嵌形态 | 宿主主进程 `import ".../engine"` 后调用 `Start` | **默认不自动启动**，由宿主自己的开关决定是否调用 | 宿主不调用 `Start` | 引擎是随宿主发行包选配的分析能力，不是宿主主流程依赖：宿主可能没带 `analysis/` 平台包、跑在不支持的平台，或客户未授权开启。默认开启会在生产上凭空多出进程、端口、内存与临时目录占用 |
+
+- 宿主示例（go-table1）用 `[analysis_engine] enabled=false` 作默认关闭开关，显式开启时才调一次 `engine.Start`；关闭时不解压、不拉起进程、不占端口，宿主行为与未集成时一致。
+- 两种形态的差异**只在「是否调用 `Start`」这一层**：端口选择、单例锁、限额、进程组终止与只读状态语义全部由 `engine.Start` 统一负责，不存在第二套守护实现，也不需要把 CLI 侧的默认值改成与宿主侧相同。
+- 因此「`lqs serve` 默认自动启动、宿主默认关闭」是长期约定；改变任一形态的默认启用行为属契约变更，须先改本文件、随 Lqs 发版，宿主再升级消费。
+
 ## 2. Go module 公开 exports（`client` 包）
 
 | 符号 | 用途 |
