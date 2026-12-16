@@ -4,8 +4,8 @@
 // 选择引擎 → 启动 Quack 服务 → 守护与状态维护」全套能力：
 //
 //	h, err := engine.Start(ctx, engine.Options{
-//	    BundleDirs: []string{"analysis"},
-//	    ExtractDir: "analysis/runtime",
+//	    BundleDirs: []string{"plugins/lqs"},
+//	    ExtractDir: "plugins/lqs/runtime",
 //	})
 //	// h == nil 表示未随包提供引擎（含不支持的平台），宿主跳过即可。
 //	// 就绪后用 h.URI() / h.Token() 配置 client.QuackClient。

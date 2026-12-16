@@ -141,8 +141,8 @@ func main() {
     defer cancel()
 
     h, err := engine.Start(ctx, engine.Options{
-        BundleDirs: []string{"analysis"},        // 发行包里的 tarball 目录
-        ExtractDir: "analysis/runtime",          // 解压目标，幂等复用
+        BundleDirs: []string{"plugins/lqs"},     // 发行包里的平台包目录
+        ExtractDir: "plugins/lqs/runtime",       // 解压目标，幂等复用
         OnReady: func(uri, token string) {
             log.Printf("分析引擎已就绪: %s", uri) // token 不要写进日志
         },

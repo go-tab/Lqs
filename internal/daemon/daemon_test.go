@@ -415,7 +415,7 @@ func TestTerminateProcessKillsGroup(t *testing.T) {
 }
 
 func TestParseEngineCmdline(t *testing.T) {
-	cli := "/opt/analysis/bin/duckdb/v2.0.1/osx_arm64/duckdb"
+	cli := "/opt/plugins/lqs/bin/duckdb/v2.0.1/osx_arm64/duckdb"
 	cmd := cli + " -cmd SET memory_limit='4GB'; LOAD quack; " +
 		"CALL quack_serve('quack:127.0.0.1:9496', token => 'xxx');"
 	p, ok := parseEngineCmdline(cmd, cli, 1234, 1234)

@@ -42,7 +42,7 @@ Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:90
 | 形态 | 入口 | 默认行为 | 关闭方式 | 设计理由 |
 | --- | --- | --- | --- | --- |
 | 应用形态 | `lqs serve`（默认子命令）、`lqs daemon` | 自动启动内嵌 Quack 引擎 | `lqs serve -no-daemon`；`daemon` 子命令本身就是显式启动 | 这就是 Lqs 自己的产品形态：Web 控制台的发现、查询与引擎状态页都以「本机有一个由本进程管理的 Quack 服务」为前提，要求开箱即用；进程生命周期完全由该 CLI 承担，单例锁（7.3.1）保证不会重复拉起 |
-| 内嵌形态 | 宿主主进程 `import ".../engine"` 后调用 `Start` | **默认不自动启动**，由宿主自己的开关决定是否调用 | 宿主不调用 `Start` | 引擎是随宿主发行包选配的分析能力，不是宿主主流程依赖：宿主可能没带 `analysis/` 平台包、跑在不支持的平台，或客户未授权开启。默认开启会在生产上凭空多出进程、端口、内存与临时目录占用 |
+| 内嵌形态 | 宿主主进程 `import ".../engine"` 后调用 `Start` | **默认不自动启动**，由宿主自己的开关决定是否调用 | 宿主不调用 `Start` | 引擎是随宿主发行包选配的分析能力，不是宿主主流程依赖：宿主可能没带 `plugins/lqs/` 平台包、跑在不支持的平台，或客户未授权开启。默认开启会在生产上凭空多出进程、端口、内存与临时目录占用 |
 
 - 宿主示例（go-table1）用 `[analysis_engine] enabled=false` 作默认关闭开关，显式开启时才调一次 `engine.Start`；关闭时不解压、不拉起进程、不占端口，宿主行为与未集成时一致。
 - 两种形态的差异**只在「是否调用 `Start`」这一层**：端口选择、单例锁、限额、进程组终止与只读状态语义全部由 `engine.Start` 统一负责，不存在第二套守护实现，也不需要把 CLI 侧的默认值改成与宿主侧相同。
@@ -154,7 +154,7 @@ musl 平台且包内带加载器时，内置引擎通过 `ld-musl-<arch>.so.1 <d
 
 ### 7.3 启用与认证
 
-- 包解压到宿主发行目录的 `analysis/` 后，守护读到 `analysis/lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。
+- 包解压到宿主发行目录的 `plugins/lqs/runtime/` 后，守护读到该目录下的 `lqs.env` 才视为「随包提供了引擎」；没有则守护不启动任何额外进程。宿主也可把已解压 bundle 直接放在 `plugins/lqs/`，由 `LQS_ENV_FILE` 指向该目录的 `lqs.env`。
 - 服务**只监听回环地址** `127.0.0.1`，起始端口 `9495`，候选端口被普通 TCP 服务占用时自动递增，上限 `Options.PortMax`（缺省 `起始端口 +100`）；`PortMax == Port` 即把端口**指定死**。守护通过 `quack_serve('quack:127.0.0.1:<port>', ...)` 显式绑定，避免 macOS 等环境下 `localhost` 解析为 IPv6 `::1` 导致 IPv4 客户端连接失败。宿主不得假定端口恒为 9495：实际端口由 `engine.Start` 的 `Options.OnReady` 回调 uri 或 `Handle.URI()` / `Status().Port` 给出。递增不会越过一个已有的 Quack 服务，见 7.3.1。
 - 同一台机器允许部署**多套系统**（如生产 + 测试），每套一个 duckdb serve：由部署方为每套显式指定**互不重叠**的端口区间（例：生产 `Port=9495, PortMax=9495`，测试 `Port=9595, PortMax=9595`）。缺省区间 `9495–9595` 只适用于单机单实例；多实例时不显式指定会因区间重叠而互相拒绝。实例域的完整定义见 7.3.1。
 - token 优先取 `LQS_QUACK_TOKEN`，为空时使用内置默认 token（开箱即用，保证 go-table1 等宿主可免手动配置连接）；token 直接传入 `quack_serve` 的 `token` 参数，不经 `CREATE SECRET`。token 管理与多 token/RBAC 属未来能力（见第 9 节）。
@@ -314,7 +314,7 @@ Lqs 未来可能演进为一套具有独立 RBAC 的系统，同时提供：
 
 | 字段 | 说明 |
 | --- | --- |
-| `BundleDirs []string` | tarball 搜索目录（只扫顶层，不递归），如宿主发行根的 `analysis/`；为空时不做 tarball 发现 |
+| `BundleDirs []string` | tarball 搜索目录（只扫顶层，不递归），如宿主发行根的 `plugins/lqs/`；为空时不做 tarball 发现 |
 | `ExtractDir string` | 解压根目录；为空时缺省为第一个搜索目录下的 `runtime/` |
 | `Token string` | Quack token；为空时依次回退环境变量 `LQS_QUACK_TOKEN`、`DefaultToken` |
 | `Port int` | 起始端口，默认 9495；被普通 TCP 服务占用时自动递增；遇到已有 Quack 服务按 7.3.1 处理 |
