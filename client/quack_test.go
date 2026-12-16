@@ -31,6 +31,7 @@ func TestValidateQuackURI(t *testing.T) {
 }
 
 func TestQuackClientRejectsDangerousSQLBeforeDial(t *testing.T) {
+	t.Setenv("LQS_SQL_GUARD", "1")
 	client := &QuackClient{URI: "quack://localhost:9494"}
 	for _, sql := range []string{
 		"DELETE FROM dataset",
@@ -48,6 +49,40 @@ func TestQuackClientRejectsDangerousSQLBeforeDial(t *testing.T) {
 			t.Fatalf("%q 期望 HTTP 400，实际 %d", sql, workerErr.Status)
 		}
 	}
+}
+
+func TestQuackClientSQLGuardEnvSwitch(t *testing.T) {
+	client := &QuackClient{AllowedFileRoots: []string{"/data"}}
+	statements := splitSQLStatements("CREATE TEMP TABLE t AS SELECT 1; SELECT * FROM t")
+
+	t.Run("默认关闭放行任意 SQL", func(t *testing.T) {
+		t.Setenv("LQS_SQL_GUARD", "")
+		if err := client.enforceSQLGuard(statements); err != nil {
+			t.Fatalf("守卫关闭时应放行任意 SQL: %v", err)
+		}
+	})
+
+	t.Run("显式开启恢复只读", func(t *testing.T) {
+		t.Setenv("LQS_SQL_GUARD", "1")
+		if err := client.enforceSQLGuard(statements); err == nil {
+			t.Fatal("守卫开启时应拒绝 CREATE")
+		}
+	})
+
+	t.Run("无法识别的值按开启", func(t *testing.T) {
+		t.Setenv("LQS_SQL_GUARD", "typo")
+		if err := client.enforceSQLGuard(statements); err == nil {
+			t.Fatal("无法识别的开关值应按开启处理")
+		}
+	})
+
+	t.Run("开启时仍放行会话变量", func(t *testing.T) {
+		t.Setenv("LQS_SQL_GUARD", "1")
+		variableStatements := splitSQLStatements("SET VARIABLE probe = 42; SELECT getvariable('probe') AS answer")
+		if err := client.enforceSQLGuard(variableStatements); err != nil {
+			t.Fatalf("会话变量语句应继续放行: %v", err)
+		}
+	})
 }
 
 func TestQuackClientAttachmentSQL(t *testing.T) {

@@ -1,6 +1,9 @@
 package sqlguard
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 // 无允许根时保持旧语义：文件读取函数一律拒绝（fail-closed）。
 func TestFileFuncRejectedWithoutRoots(t *testing.T) {
@@ -104,5 +107,49 @@ func TestCommentsIgnoredForFileFuncs(t *testing.T) {
 	}
 	if !IsReadOnlySQLWithRoots("SELECT 1 /* read_xlsx('/etc/passwd') */", roots) {
 		t.Fatal("块注释里的调用不应误伤")
+	}
+}
+
+func TestGuardEnabled(t *testing.T) {
+	old, existed := os.LookupEnv(GuardEnv)
+	t.Cleanup(func() {
+		if existed {
+			_ = os.Setenv(GuardEnv, old)
+			return
+		}
+		_ = os.Unsetenv(GuardEnv)
+	})
+
+	cases := []struct {
+		name  string
+		value string
+		unset bool
+		want  bool
+	}{
+		{name: "未设置", unset: true, want: false},
+		{name: "空值", value: "", want: false},
+		{name: "数字零", value: "0", want: false},
+		{name: "false", value: "FALSE", want: false},
+		{name: "off", value: " off ", want: false},
+		{name: "no", value: "No", want: false},
+		{name: "数字一", value: "1", want: true},
+		{name: "true", value: "true", want: true},
+		{name: "on", value: "ON", want: true},
+		{name: "yes", value: "yes", want: true},
+		{name: "无法识别按开启", value: "typo", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.unset {
+				if err := os.Unsetenv(GuardEnv); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				t.Setenv(GuardEnv, tc.value)
+			}
+			if got := GuardEnabled(); got != tc.want {
+				t.Fatalf("GuardEnabled() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

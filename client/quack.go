@@ -30,8 +30,9 @@ type QuackClient struct {
 
 var _ Worker = (*QuackClient)(nil)
 
-// Query 把 XLSX / Parquet 附件声明成临时表，再执行由守卫校验过的 SQL。
-// 多语句按分号拆开后逐条执行；最后一条 SELECT/WITH 的结果作为查询返回。
+// Query 把 XLSX / Parquet 附件声明成临时表，再执行 SQL。
+// SQL 守卫默认关闭，由 LQS_SQL_GUARD=1 显式启用；多语句按分号拆开后逐条执行，
+// 最后一条 SELECT/WITH 的结果作为查询返回。
 func (c *QuackClient) Query(ctx context.Context, req WorkerQueryRequest) (*WorkerQueryResult, error) {
 	uri, err := validateQuackURI(c.URI)
 	if err != nil {
@@ -41,10 +42,8 @@ func (c *QuackClient) Query(ctx context.Context, req WorkerQueryRequest) (*Worke
 	if len(statements) == 0 {
 		return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 不能为空"}
 	}
-	for _, stmt := range statements {
-		if !sqlguard.IsReadOnlySQLWithRoots(stmt.text, c.AllowedFileRoots) {
-			return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 含被禁止的写操作或越出允许根目录的文件读取"}
-		}
+	if err := c.enforceSQLGuard(statements); err != nil {
+		return nil, err
 	}
 
 	timeout := c.Timeout
@@ -173,6 +172,19 @@ func (c *QuackClient) Query(ctx context.Context, req WorkerQueryRequest) (*Worke
 		Truncated:  truncated,
 		DurationMS: time.Since(startedAt).Milliseconds(),
 	}, nil
+}
+
+// enforceSQLGuard 在守卫开启时逐条校验 SQL；默认关闭时直接放行，由管理员自担风险。
+func (c *QuackClient) enforceSQLGuard(statements []sqlStatement) error {
+	if !sqlguard.GuardEnabled() {
+		return nil
+	}
+	for _, stmt := range statements {
+		if !sqlguard.IsReadOnlySQLWithRoots(stmt.text, c.AllowedFileRoots) {
+			return &WorkerError{Status: 400, Code: 1, Message: "SQL 含被禁止的写操作或越出允许根目录的文件读取"}
+		}
+	}
+	return nil
 }
 
 // attachmentSQL 只接受 XLSX 与 Parquet 附件；路径、别名与区域都先校验再拼进 SQL。

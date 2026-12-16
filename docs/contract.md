@@ -80,13 +80,16 @@ Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:90
 
 文件路径两种写法等价可选：① `attachments` 声明后查临时表别名；② SQL 正文直接写 `read_xlsx(<路径>, ...)` / `read_parquet(<路径>)` 等原生函数，字面量路径（调用内第一个字符串实参）须落在 `AllowedFileRoots` 内，越根、`..` 穿越、相对路径一律拒绝。宿主可在调用前把部署根占位符（如 `${data.root}`）替换为真实物理路径，守卫只认替换后的字面量。跨源附件（mysql/postgres/mssql/odbc）不属于 Quack 客户端契约。
 
-## 4. SQL 守卫（信任模型）
+## 4. SQL 守卫（可选安全策略）
 
-- 调用方默认是可信的数据开发角色。SQL 正文允许 `SELECT` / `WITH` / `LOAD` / `ATTACH` / `DETACH` / `SET VARIABLE` / `RESET VARIABLE` 及多语句组合。
-- 多语句按分号拆分后在同一个连接上按原顺序逐条执行；客户端返回**最后一条 `SELECT` / `WITH`** 的结果，前置语句只执行、不返回结果。同一连接内由 `SET VARIABLE` 设置的变量对后续语句可见。若没有结果语句，返回空列空行；任一句失败即整体失败。
-- 禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；引擎参数类 `SET` / `RESET` 一律禁止，只允许窄口径的 `SET VARIABLE` / `RESET VARIABLE`。`read_*` 文件读取函数仅当字面量路径落在 `AllowedFileRoots` 内时放行（`IsReadOnlySQLWithRoots`），未配置允许根时一律拒绝。
+- **默认关闭**：`LQS_SQL_GUARD` 未设置或取 `0` / `false` / `off` / `no` 时，客户端不做 SQL 内容守卫；调用方（管理员）可写任意 SQL，包括写操作、DDL、引擎参数 `SET` / `RESET`、`INSTALL` 与字面量文件路径，风险由调用方自担。此开关只放宽 SQL 正文校验，不放松 `client` 的本机 Quack 地址校验，也不绕过附件声明的别名、区域与路径校验。
+- **显式开启**：`LQS_SQL_GUARD` 取 `1` / `true` / `on` / `yes` 或其他无法识别的非空值时启用下列只读策略；无法识别的值按启用处理（fail-closed），避免拼写错误意外关闭守卫。
+- 开启守卫时，SQL 正文允许 `SELECT` / `WITH` / `LOAD` / `ATTACH` / `DETACH` / `SET VARIABLE` / `RESET VARIABLE` 及多语句组合。
+- 多语句按分号拆分后在同一个连接上按原顺序逐条执行；客户端返回**最后一条 `SELECT` / `WITH`** 的结果，前置语句只执行、不返回结果。同一连接内由 `SET VARIABLE` 设置的变量对后续语句可见。若没有结果语句，返回空列空行；任一句失败即整体失败。该语义不受守卫开关影响。
+- 开启守卫时，禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；引擎参数类 `SET` / `RESET` 一律禁止，只允许窄口径的 `SET VARIABLE` / `RESET VARIABLE`。`read_*` 文件读取函数仅当字面量路径落在 `AllowedFileRoots` 内时放行（`IsReadOnlySQLWithRoots`），未配置允许根时一律拒绝。
 - 数据源凭据不得明文写在 SQL 正文里，避免进入 AI 上下文、prompt 与日志。
 - `client` 侧的 `validateQuackURI` 只放行本机地址，避免 token 外发。
+- 多语句拆分是词法级处理（字符串、标识符引号与注释内的分号不拆），不是完整 SQL 语法树；dollar-quoted 字符串与过程式块中的分号不做特殊识别。
 
 ## 5. 兼容性与变更流程
 

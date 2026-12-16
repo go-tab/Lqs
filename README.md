@@ -173,11 +173,12 @@ func main() {
 
 详见 `docs/contract.md` 第 1.1、7.3.1、10、11 节。
 
-## 附件与只读守卫
+## 附件与 SQL 守卫
 
 - `xlsx` / `excel`：DuckDB `excel` 扩展的 `read_xlsx`，可声明 `sheet` / `range` / `header`；服务端显式写出 `header` 与 `stop_at_empty = false`。
 - `parquet`：内建 `read_parquet`，不需要扩展。
-- SQL 正文里写 `read_xlsx(...)` / `read_parquet(...)` 等文件读取函数，仅当字面量路径落在 `AllowedFileRoots` 内时放行；越根、`..` 穿越、相对路径一律拒绝，未配置允许根时 fail-closed。
+- SQL 守卫是**可选安全策略，默认关闭**：`LQS_SQL_GUARD` 未设置或为 `0` / `false` / `off` / `no` 时不校验 SQL 正文，管理员可写任意 SQL，风险自担；设为 `1` / `true` / `on` / `yes`（或其他无法识别的非空值，按开启处理）才启用只读策略。开关只影响 SQL 正文，不影响本机 Quack 地址校验与附件声明校验。
+- 开启守卫时，SQL 正文里写 `read_xlsx(...)` / `read_parquet(...)` 等文件读取函数，仅当字面量路径落在 `AllowedFileRoots` 内时放行；越根、`..` 穿越、相对路径一律拒绝，未配置允许根时 fail-closed。
 - 跨源附件（mysql/postgres/mssql/odbc）不属于 Quack 客户端契约，详见 `docs/contract.md`。
 
 ## 平台产物与部署守护

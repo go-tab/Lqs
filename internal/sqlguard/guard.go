@@ -2,10 +2,14 @@
 package sqlguard
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 )
+
+// GuardEnv 控制 SQL 守卫；默认关闭，显式设为真值时才启用只读策略。
+const GuardEnv = "LQS_SQL_GUARD"
 
 var (
 	forbiddenSQLWords = regexp.MustCompile(`(?i)\b(COPY|EXPORT|IMPORT|PRAGMA|CALL|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|SET|RESET|CHECKPOINT|VACUUM|FORCE|EXECUTE|INSTALL)\b`)
@@ -15,6 +19,22 @@ var (
 	setVariablePattern          = regexp.MustCompile(`(?i)^SET\s+VARIABLE\s+[A-Za-z_][A-Za-z0-9_]*\s*=`)
 	resetVariablePattern        = regexp.MustCompile(`(?i)^RESET\s+VARIABLE\s+[A-Za-z_][A-Za-z0-9_]*\s*$`)
 )
+
+// GuardEnabled 返回是否启用 SQL 守卫。
+// 未设置或为 0/false/off/no 时关闭；其他非空值（含无法识别的值）一律按开启处理，
+// 避免拼写错误意外关闭守卫。
+func GuardEnabled() bool {
+	raw, ok := os.LookupEnv(GuardEnv)
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "0", "false", "off", "no":
+		return false
+	default:
+		return true
+	}
+}
 
 // IsReadOnlySQL 校验 SQL 不含写操作与直接文件读取。
 // 调用方是可信的数据开发，允许 LOAD / ATTACH / DETACH 与 SELECT 组成多语句，
