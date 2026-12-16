@@ -9,7 +9,11 @@ import (
 
 var (
 	forbiddenSQLWords = regexp.MustCompile(`(?i)\b(COPY|EXPORT|IMPORT|PRAGMA|CALL|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|SET|RESET|CHECKPOINT|VACUUM|FORCE|EXECUTE|INSTALL)\b`)
-	forbiddenSQLFuncs = regexp.MustCompile(`(?i)\b(read_csv|read_csv_auto|read_parquet|parquet_scan|read_json|read_json_auto|json_scan|read_xlsx|read_xls|read_text|read_blob|glob|sqlite_scan|postgres_scan|mysql_scan|httpfs)\b`)
+	// 变量控制语句只放行 SET/RESET VARIABLE；引擎参数类 SET 仍由 forbiddenSQLWords 拒绝。
+	forbiddenSQLWordsNoSetReset = regexp.MustCompile(`(?i)\b(COPY|EXPORT|IMPORT|PRAGMA|CALL|CREATE|DROP|ALTER|INSERT|UPDATE|DELETE|TRUNCATE|CHECKPOINT|VACUUM|FORCE|EXECUTE|INSTALL)\b`)
+	forbiddenSQLFuncs           = regexp.MustCompile(`(?i)\b(read_csv|read_csv_auto|read_parquet|parquet_scan|read_json|read_json_auto|json_scan|read_xlsx|read_xls|read_text|read_blob|glob|sqlite_scan|postgres_scan|mysql_scan|httpfs)\b`)
+	setVariablePattern          = regexp.MustCompile(`(?i)^SET\s+VARIABLE\s+[A-Za-z_][A-Za-z0-9_]*\s*=`)
+	resetVariablePattern        = regexp.MustCompile(`(?i)^RESET\s+VARIABLE\s+[A-Za-z_][A-Za-z0-9_]*\s*$`)
 )
 
 // IsReadOnlySQL 校验 SQL 不含写操作与直接文件读取。
@@ -34,12 +38,29 @@ func IsReadOnlySQLWithRoots(sqlText string, roots []string) bool {
 		return false
 	}
 	first := strings.ToUpper(words[0])
-	if first != "SELECT" && first != "WITH" && first != "LOAD" && first != "ATTACH" && first != "DETACH" {
+	variableStatement := false
+	switch first {
+	case "SELECT", "WITH", "LOAD", "ATTACH", "DETACH":
+	case "SET":
+		if !setVariablePattern.MatchString(clean) {
+			return false
+		}
+		variableStatement = true
+	case "RESET":
+		if !resetVariablePattern.MatchString(clean) {
+			return false
+		}
+		variableStatement = true
+	default:
 		return false
 	}
 	// 关键词检查在剥掉字符串内容的版本上做，避免误伤用户数据
 	stripped := stripSQLNoise(sqlText)
-	if forbiddenSQLWords.MatchString(stripped) {
+	forbidden := forbiddenSQLWords
+	if variableStatement {
+		forbidden = forbiddenSQLWordsNoSetReset
+	}
+	if forbidden.MatchString(stripped) {
 		return false
 	}
 	if !forbiddenSQLFuncs.MatchString(stripped) {

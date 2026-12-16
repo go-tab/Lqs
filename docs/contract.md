@@ -82,9 +82,9 @@ Web 控制台整体挂在 **`/lqs/` 路径前缀**下（如 `http://127.0.0.1:90
 
 ## 4. SQL 守卫（信任模型）
 
-- 调用方默认是可信的数据开发角色。SQL 正文允许 `SELECT` / `WITH` / `LOAD` / `ATTACH` / `DETACH` 及多语句组合。
-- 多语句按分号拆分后在同一个连接上按原顺序逐条执行；客户端返回**最后一条 `SELECT` / `WITH`** 的结果，前置语句只执行、不返回结果。若没有结果语句，返回空列空行；任一句失败即整体失败。
-- 禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；`read_*` 文件读取函数仅当字面量路径落在 `AllowedFileRoots` 内时放行（`IsReadOnlySQLWithRoots`），未配置允许根时一律拒绝。
+- 调用方默认是可信的数据开发角色。SQL 正文允许 `SELECT` / `WITH` / `LOAD` / `ATTACH` / `DETACH` / `SET VARIABLE` / `RESET VARIABLE` 及多语句组合。
+- 多语句按分号拆分后在同一个连接上按原顺序逐条执行；客户端返回**最后一条 `SELECT` / `WITH`** 的结果，前置语句只执行、不返回结果。同一连接内由 `SET VARIABLE` 设置的变量对后续语句可见。若没有结果语句，返回空列空行；任一句失败即整体失败。
+- 禁止写操作（`INSERT` / `UPDATE` / `DELETE` / `DROP` / `CREATE` / `COPY` / `EXPORT` / `IMPORT` / `ALTER` / `TRUNCATE` 等）与 `INSTALL`（保持离线预置约束）；引擎参数类 `SET` / `RESET` 一律禁止，只允许窄口径的 `SET VARIABLE` / `RESET VARIABLE`。`read_*` 文件读取函数仅当字面量路径落在 `AllowedFileRoots` 内时放行（`IsReadOnlySQLWithRoots`），未配置允许根时一律拒绝。
 - 数据源凭据不得明文写在 SQL 正文里，避免进入 AI 上下文、prompt 与日志。
 - `client` 侧的 `validateQuackURI` 只放行本机地址，避免 token 外发。
 

@@ -37,6 +37,7 @@ func TestQuackClientRejectsDangerousSQLBeforeDial(t *testing.T) {
 		"SELECT * FROM read_parquet('/etc/passwd')",
 		"SELECT * FROM read_xlsx('/etc/passwd')",
 		"SELECT 1; DELETE FROM dataset",
+		"SET memory_limit = '2GB'",
 	} {
 		_, err := client.Query(context.Background(), WorkerQueryRequest{SQL: sql})
 		var workerErr *WorkerError
@@ -163,5 +164,13 @@ func TestQuackClientLive(t *testing.T) {
 	}
 	if len(result.Columns) != 1 || result.Columns[0] != "answer" || len(result.Rows) != 1 || result.Rows[0]["answer"] != float64(42) {
 		t.Fatalf("多语句应返回最后 SELECT 结果，实际: %+v", result)
+	}
+
+	result, err = client.Query(context.Background(), WorkerQueryRequest{SQL: "SET VARIABLE probe = 42; SELECT getvariable('probe') AS answer"})
+	if err != nil {
+		t.Fatalf("会话变量多语句查询失败: %v", err)
+	}
+	if len(result.Columns) != 1 || result.Columns[0] != "answer" || len(result.Rows) != 1 || result.Rows[0]["answer"] != float64(42) {
+		t.Fatalf("会话变量应传递给后续语句，实际: %+v", result)
 	}
 }

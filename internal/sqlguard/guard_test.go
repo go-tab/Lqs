@@ -70,6 +70,32 @@ func TestWriteOpsStillForbiddenWithRoots(t *testing.T) {
 	}
 }
 
+func TestSessionVariableStatements(t *testing.T) {
+	allowed := []string{
+		"SET VARIABLE probe = 42",
+		"SET VARIABLE probe = 'a'",
+		"RESET VARIABLE probe",
+		"/* comment */ SET VARIABLE probe = 42",
+	}
+	for _, sql := range allowed {
+		if !IsReadOnlySQL(sql) {
+			t.Fatalf("会话变量语句应放行：%s", sql)
+		}
+	}
+	rejected := []string{
+		"SET memory_limit = '2GB'",
+		"SET threads = 1",
+		"RESET memory_limit",
+		"SET VARIABLE probe = (DELETE FROM t)",
+		"SET VARIABLE probe = 1; DELETE FROM t",
+	}
+	for _, sql := range rejected {
+		if IsReadOnlySQL(sql) {
+			t.Fatalf("引擎参数或夹带写操作应拒绝：%s", sql)
+		}
+	}
+}
+
 // 注释里的函数调用不参与校验；注释剥除后语句仍须合法。
 func TestCommentsIgnoredForFileFuncs(t *testing.T) {
 	roots := []string{"/data"}
