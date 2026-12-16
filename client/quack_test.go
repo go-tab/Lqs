@@ -36,6 +36,7 @@ func TestQuackClientRejectsDangerousSQLBeforeDial(t *testing.T) {
 		"DELETE FROM dataset",
 		"SELECT * FROM read_parquet('/etc/passwd')",
 		"SELECT * FROM read_xlsx('/etc/passwd')",
+		"SELECT 1; DELETE FROM dataset",
 	} {
 		_, err := client.Query(context.Background(), WorkerQueryRequest{SQL: sql})
 		var workerErr *WorkerError
@@ -112,6 +113,35 @@ func TestQuackClientAttachmentSQL(t *testing.T) {
 	}
 }
 
+func TestSplitSQLStatementsRespectsQuotesAndComments(t *testing.T) {
+	stmts := splitSQLStatements("-- header; comment\nSELECT 'a;b' AS s; /* block; comment */ SELECT 42 AS answer; -- tail")
+	if len(stmts) != 2 {
+		t.Fatalf("期望 2 条语句，实际 %d: %+v", len(stmts), stmts)
+	}
+	if !strings.Contains(stmts[0].clean, "'a;b'") {
+		t.Fatalf("字符串里的分号被错误拆分: %+v", stmts[0])
+	}
+	if !strings.Contains(stmts[1].clean, "SELECT 42 AS answer") {
+		t.Fatalf("块注释后的语句解析错误: %+v", stmts[1])
+	}
+	if !isResultStatement(stmts[0].clean) || !isResultStatement(stmts[1].clean) {
+		t.Fatalf("结果语句识别错误: %+v", stmts)
+	}
+}
+
+func TestSplitSQLStatementsIdentifiesSetupStatements(t *testing.T) {
+	stmts := splitSQLStatements("LOAD quack; ATTACH '' AS probe (TYPE SQLITE); SELECT 7 AS answer;")
+	if len(stmts) != 3 {
+		t.Fatalf("期望 3 条语句，实际 %d: %+v", len(stmts), stmts)
+	}
+	if isResultStatement(stmts[0].clean) || isResultStatement(stmts[1].clean) {
+		t.Fatalf("LOAD/ATTACH 不应被识别为结果语句: %+v", stmts)
+	}
+	if !isResultStatement(stmts[2].clean) {
+		t.Fatalf("SELECT 应被识别为结果语句: %+v", stmts[2])
+	}
+}
+
 // TestQuackClientLive 用真实 DuckDB CLI Quack 服务做可选回归；默认跳过。
 func TestQuackClientLive(t *testing.T) {
 	uri := os.Getenv("DUCKDB_QUACK_URI")
@@ -125,5 +155,13 @@ func TestQuackClientLive(t *testing.T) {
 	}
 	if len(result.Columns) != 1 || result.Columns[0] != "answer" || len(result.Rows) != 1 || result.Rows[0]["answer"] != float64(42) {
 		t.Fatalf("SELECT 42 结果不符: %+v", result)
+	}
+
+	result, err = client.Query(context.Background(), WorkerQueryRequest{SQL: "SELECT 1 AS first_value; SELECT 42 AS answer"})
+	if err != nil {
+		t.Fatalf("多语句 Quack 查询失败: %v", err)
+	}
+	if len(result.Columns) != 1 || result.Columns[0] != "answer" || len(result.Rows) != 1 || result.Rows[0]["answer"] != float64(42) {
+		t.Fatalf("多语句应返回最后 SELECT 结果，实际: %+v", result)
 	}
 }

@@ -31,13 +31,20 @@ type QuackClient struct {
 var _ Worker = (*QuackClient)(nil)
 
 // Query 把 XLSX / Parquet 附件声明成临时表，再执行由守卫校验过的 SQL。
+// 多语句按分号拆开后逐条执行；最后一条 SELECT/WITH 的结果作为查询返回。
 func (c *QuackClient) Query(ctx context.Context, req WorkerQueryRequest) (*WorkerQueryResult, error) {
 	uri, err := validateQuackURI(c.URI)
 	if err != nil {
 		return nil, &WorkerError{Status: 400, Code: 1, Message: err.Error()}
 	}
-	if !sqlguard.IsReadOnlySQLWithRoots(req.SQL, c.AllowedFileRoots) {
-		return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 含被禁止的写操作或越出允许根目录的文件读取"}
+	statements := splitSQLStatements(req.SQL)
+	if len(statements) == 0 {
+		return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 不能为空"}
+	}
+	for _, stmt := range statements {
+		if !sqlguard.IsReadOnlySQLWithRoots(stmt.text, c.AllowedFileRoots) {
+			return nil, &WorkerError{Status: 400, Code: 1, Message: "SQL 含被禁止的写操作或越出允许根目录的文件读取"}
+		}
 	}
 
 	timeout := c.Timeout
@@ -82,50 +89,81 @@ func (c *QuackClient) Query(ctx context.Context, req WorkerQueryRequest) (*Worke
 		}
 	}
 
-	statement, err := connection.NewStatement()
-	if err != nil {
-		return nil, quackError("创建 Quack statement", err)
+	lastResult := -1
+	for i, stmt := range statements {
+		if isResultStatement(stmt.clean) {
+			lastResult = i
+		}
 	}
-	defer statement.Close()
-	if err := statement.SetSqlQuery(strings.TrimSpace(req.SQL)); err != nil {
-		return nil, quackError("设置 Quack SQL", err)
+	if lastResult < 0 {
+		for _, stmt := range statements {
+			if err := execQuack(ctx, connection, stmt.text); err != nil {
+				return nil, quackError("执行只读语句", err)
+			}
+		}
+		return &WorkerQueryResult{
+			Columns:    []string{},
+			Rows:       []map[string]any{},
+			DurationMS: time.Since(startedAt).Milliseconds(),
+		}, nil
 	}
-	reader, _, err := statement.ExecuteQuery(ctx)
-	if err != nil {
-		return nil, quackError("执行 Quack 查询", err)
-	}
-	defer reader.Release()
 
-	fields := reader.Schema().Fields()
-	columns := make([]string, len(fields))
-	for i, field := range fields {
-		columns[i] = field.Name
-	}
-
+	columns := []string{}
 	rows := make([]map[string]any, 0)
 	truncated := false
-	for reader.Next() {
-		record := reader.RecordBatch()
-		if record == nil {
+	for i, stmt := range statements {
+		if i != lastResult {
+			if err := execQuack(ctx, connection, stmt.text); err != nil {
+				return nil, quackError("执行前置语句", err)
+			}
 			continue
 		}
-		for row := 0; row < int(record.NumRows()); row++ {
-			if req.MaxRows > 0 && len(rows) >= req.MaxRows {
-				truncated = true
+
+		statement, err := connection.NewStatement()
+		if err != nil {
+			return nil, quackError("创建 Quack statement", err)
+		}
+		if err := statement.SetSqlQuery(strings.TrimSpace(stmt.text)); err != nil {
+			statement.Close()
+			return nil, quackError("设置 Quack SQL", err)
+		}
+		reader, _, err := statement.ExecuteQuery(ctx)
+		if err != nil {
+			statement.Close()
+			return nil, quackError("执行 Quack 查询", err)
+		}
+
+		fields := reader.Schema().Fields()
+		columns = make([]string, len(fields))
+		for j, field := range fields {
+			columns[j] = field.Name
+		}
+		for reader.Next() {
+			record := reader.RecordBatch()
+			if record == nil {
+				continue
+			}
+			for row := 0; row < int(record.NumRows()); row++ {
+				if req.MaxRows > 0 && len(rows) >= req.MaxRows {
+					truncated = true
+					break
+				}
+				values := make(map[string]any, len(columns))
+				for column, name := range columns {
+					values[name] = arrowValue(record.Column(column).GetOneForMarshal(row))
+				}
+				rows = append(rows, values)
+			}
+			if truncated {
 				break
 			}
-			values := make(map[string]any, len(columns))
-			for column, name := range columns {
-				values[name] = arrowValue(record.Column(column).GetOneForMarshal(row))
-			}
-			rows = append(rows, values)
 		}
-		if truncated {
-			break
+		readErr := reader.Err()
+		reader.Release()
+		statement.Close()
+		if readErr != nil {
+			return nil, quackError("读取 Quack 结果", readErr)
 		}
-	}
-	if err := reader.Err(); err != nil {
-		return nil, quackError("读取 Quack 结果", err)
 	}
 
 	return &WorkerQueryResult{
@@ -201,6 +239,113 @@ func (c *QuackClient) validateFilePath(path string) (string, error) {
 	return absolute, nil
 }
 
+type sqlStatement struct {
+	text  string
+	clean string
+}
+
+// splitSQLStatements 按顶层分号拆分用户 SQL；字符串、标识符引号与注释内的分号不拆分。
+// clean 是不含注释的版本，只用于识别首关键字和过滤纯注释语句。
+func splitSQLStatements(sql string) []sqlStatement {
+	var stmts []sqlStatement
+	var text, clean strings.Builder
+	var quote byte
+	lineComment := false
+	blockDepth := 0
+
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		if lineComment {
+			text.WriteByte(c)
+			if c == '\n' {
+				lineComment = false
+				clean.WriteByte('\n')
+			}
+			continue
+		}
+		if blockDepth > 0 {
+			text.WriteByte(c)
+			if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+				blockDepth++
+				text.WriteByte('*')
+				i++
+				continue
+			}
+			if c == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+				text.WriteByte('/')
+				i++
+				blockDepth--
+				if blockDepth == 0 {
+					clean.WriteByte(' ')
+				}
+			}
+			continue
+		}
+		if quote != 0 {
+			text.WriteByte(c)
+			clean.WriteByte(c)
+			if c == quote {
+				if i+1 < len(sql) && sql[i+1] == quote {
+					text.WriteByte(quote)
+					clean.WriteByte(quote)
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+			text.WriteByte(c)
+			clean.WriteByte(c)
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			lineComment = true
+			text.WriteByte(c)
+			text.WriteByte('-')
+			i++
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			blockDepth = 1
+			text.WriteByte(c)
+			text.WriteByte('*')
+			i++
+		case c == ';':
+			appendSQLStatement(&stmts, text, clean)
+			text.Reset()
+			clean.Reset()
+		default:
+			text.WriteByte(c)
+			clean.WriteByte(c)
+		}
+	}
+	appendSQLStatement(&stmts, text, clean)
+	return stmts
+}
+
+func appendSQLStatement(stmts *[]sqlStatement, text, clean strings.Builder) {
+	if strings.TrimSpace(clean.String()) == "" {
+		return
+	}
+	*stmts = append(*stmts, sqlStatement{
+		text:  strings.TrimSpace(text.String()),
+		clean: strings.TrimSpace(clean.String()),
+	})
+}
+
+func isResultStatement(clean string) bool {
+	fields := strings.Fields(clean)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToUpper(fields[0]) {
+	case "SELECT", "WITH":
+		return true
+	default:
+		return false
+	}
+}
+
 func execQuack(ctx context.Context, connection adbc.Connection, sql string) error {
 	statement, err := connection.NewStatement()
 	if err != nil {
@@ -210,8 +355,14 @@ func execQuack(ctx context.Context, connection adbc.Connection, sql string) erro
 	if err := statement.SetSqlQuery(sql); err != nil {
 		return err
 	}
-	_, err = statement.ExecuteUpdate(ctx)
-	return err
+	reader, _, err := statement.ExecuteQuery(ctx)
+	if err != nil {
+		return err
+	}
+	defer reader.Release()
+	for reader.Next() {
+	}
+	return reader.Err()
 }
 
 // validateQuackURI 只放行本机 Quack 服务：它是内部分析进程，token 不应发给任意主机。
